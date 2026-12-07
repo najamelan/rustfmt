@@ -7,6 +7,7 @@ use rustc_ast::{ForLoopKind, MatchKind, ast, token};
 use rustc_span::{BytePos, Span};
 use tracing::debug;
 
+use crate::attr::attrs_with_separator;
 use crate::chains::rewrite_chain;
 use crate::closures;
 use crate::comment::{
@@ -21,6 +22,7 @@ use crate::lists::{
 };
 use crate::macros::{MacroPosition, rewrite_macro};
 use crate::matches::rewrite_match;
+use crate::one_line_blocks::{join_block_prefix, rewrite_one_line_block};
 use crate::overflow::{self, IntoOverflowableItem, OverflowableItem};
 use crate::pairs::{PairParts, rewrite_all_pairs, rewrite_pair};
 use crate::range::rewrite_range;
@@ -400,27 +402,36 @@ pub(crate) fn format_expr(
             } else {
                 ""
             };
-            if let rw @ Ok(_) = rewrite_single_line_block(
-                context,
-                format!("{kind} {mover}").as_str(),
-                block,
-                Some(&expr.attrs),
-                None,
-                shape,
-            ) {
+            // Structural formatting: `one_line_simple_blocks` decides in `rewrite_block`.
+            let single_line = if context.config.one_line_simple_blocks() {
+                Err(RewriteError::Unknown)
+            } else {
+                rewrite_single_line_block(
+                    context,
+                    format!("{kind} {mover}").as_str(),
+                    block,
+                    Some(&expr.attrs),
+                    None,
+                    shape,
+                )
+            };
+            if let rw @ Ok(_) = single_line {
                 rw
             } else {
                 // 6 = `async `
                 let budget = shape.width.saturating_sub(6);
-                Ok(format!(
-                    "{kind} {mover}{}",
-                    rewrite_block(
-                        block,
-                        Some(&expr.attrs),
-                        None,
-                        context,
-                        Shape::legacy(budget, shape.indent)
-                    )?
+                let block_str = rewrite_block(
+                    block,
+                    Some(&expr.attrs),
+                    None,
+                    context,
+                    Shape::legacy(budget, shape.indent),
+                )?;
+                Ok(join_block_prefix(
+                    context,
+                    &format!("{kind} {mover}"),
+                    &block_str,
+                    shape.indent,
                 ))
             }
         }
@@ -449,9 +460,13 @@ pub(crate) fn format_expr(
                 attrs.last().map_or(expr.span.lo(), |attr| attr.span.hi()),
                 expr.span.lo(),
             );
+            let attrs_str = attrs_with_separator(context, attrs_str, span, shape);
             combine_strs_with_missing_comments(context, &attrs_str, &expr_str, span, shape, false)
         })
 }
+
+/// A one-line `if cond { stmt }` has a condition of at most this many characters.
+const ONE_LINE_COND_MAX: usize = 50;
 
 pub(crate) fn rewrite_array<'a, T: 'a + IntoOverflowableItem<'a>>(
     name: &'a str,
@@ -640,6 +655,18 @@ fn rewrite_block_inner(
 
     let result_str =
         rewrite_block_with_visitor(context, &prefix, block, attrs, label, shape, true)?;
+    // Structural formatting: one line only for a single simple statement.
+    if context.config.one_line_simple_blocks() {
+        if allow_single_line && label.is_none() && attrs.map_or(true, |a| a.is_empty()) {
+            let one_line = shape
+                .offset_left_opt(last_line_width(&prefix, context.config.tab_spaces()))
+                .and_then(|block_shape| rewrite_one_line_block(context, block, block_shape));
+            if let Some(block_str) = one_line {
+                return Ok(format!("{prefix}{block_str}"));
+            }
+        }
+        return Ok(result_str);
+    }
     if allow_single_line && result_str.lines().count() <= 3 {
         if let rw @ Ok(_) = rewrite_single_line_block(context, &prefix, block, attrs, label, shape)
         {
@@ -933,6 +960,21 @@ impl<'a> ControlFlow<'a> {
         shape: Shape,
         offset: usize,
     ) -> RewriteResult {
+        // Structural formatting: the chain of a condition is not split for its components
+        // (`chains::SPLIT_MIN_CALLS`, decided).
+        let was = crate::chains::IN_CONDITION.with(|c| c.replace(true));
+        let result = self.rewrite_cond_pat_expr(context, expr, shape, offset);
+        crate::chains::IN_CONDITION.with(|c| c.set(was));
+        result
+    }
+
+    fn rewrite_cond_pat_expr(
+        &self,
+        context: &RewriteContext<'_>,
+        expr: &ast::Expr,
+        shape: Shape,
+        offset: usize,
+    ) -> RewriteResult {
         debug!("rewrite_pat_expr {:?} {:?} {:?}", shape, self.pat, expr);
 
         let cond_shape = shape.offset_left(offset, expr.span)?;
@@ -1180,6 +1222,14 @@ pub(crate) fn rewrite_else_kw_with_comments(
         }
         ControlBraceStyle::AlwaysSameLine => " ",
     };
+    // Structural formatting: a blank line between the closing brace and `else` on its own line.
+    let blank_before_else;
+    let before_sep = if context.config.structural_blank_lines() && before_sep != " " {
+        blank_before_else = format!("\n{before_sep}");
+        blank_before_else.as_str()
+    } else {
+        before_sep
+    };
     let after_sep = match context.config.control_brace_style() {
         ControlBraceStyle::AlwaysNextLine if is_last => newline_sep.as_ref(),
         _ => " ",
@@ -1190,6 +1240,137 @@ pub(crate) fn rewrite_else_kw_with_comments(
         before_else_kw_comment.as_ref().map_or(before_sep, |s| &**s),
         after_else_kw_comment.as_ref().map_or(after_sep, |s| &**s),
     )
+}
+
+impl<'a> ControlFlow<'a> {
+    /// Structural formatting: an `if` / `else if` / `else` chain whose branches each hold one
+    /// value (no `;`) goes on one line per branch, the braces and the shared parts aligned, when
+    /// every line fits and has at most `MAX_LINE_COMPONENTS` components or the branches align
+    /// (decided):
+    ///
+    /// ```text
+    /// if tx.is_closed() { Poll::Ready( Err( ErrorKind::Closed.into() ) ) }
+    /// else              { Poll::Ready( Ok ( ()                       ) ) }
+    /// ```
+    fn rewrite_one_line_branches(
+        &self,
+        context: &RewriteContext<'_>,
+        shape: Shape,
+    ) -> Option<String> {
+        use crate::one_line_blocks::{
+            IN_ALIGN_GROUP, MAX_LINE_COMPONENTS, branches_align, components,
+        };
+        if !context.config.one_line_simple_blocks() || shape.offset > shape.indent.width() {
+            return None;
+        }
+        // The value of a block: one expression without `;`, no comment, no attribute.
+        let value = |block: &'a ast::Block| -> Option<&'a ast::Expr> {
+            if block.rules != ast::BlockCheckMode::Default
+                || block.stmts.len() != 1
+                || block_contains_comment(context, block)
+            {
+                return None;
+            }
+            match &block.stmts[0].kind {
+                ast::StmtKind::Expr(e) if e.attrs.is_empty() => Some(e),
+                _ => None,
+            }
+        };
+        if self
+            .inner_attributes
+            .as_ref()
+            .is_some_and(|a| !a.is_empty())
+        {
+            return None;
+        }
+        // (header, its condition, value)
+        let mut rows: Vec<(String, Option<&ast::Expr>, &ast::Expr)> = Vec::new();
+        let alt_block_sep = &shape.indent.to_string_with_newline(context.config);
+        let (mut cond, mut pat, mut block, mut else_block, mut span, mut prefix) = (
+            self.cond?,
+            self.pat,
+            self.block,
+            self.else_block,
+            self.span,
+            "",
+        );
+        loop {
+            let head = ControlFlow::new_if(cond, pat, block, None, false, false, span);
+            let (cond_str, _) = head.rewrite_cond(context, shape, alt_block_sep).ok()?;
+            let header = format!("{prefix}{}", cond_str.trim_end());
+            if header.contains('\n') {
+                return None;
+            }
+            rows.push((header, Some(cond), value(block)?));
+            let else_expr = else_block?;
+            if contains_comment(context.snippet(mk_sp(block.span.hi(), else_expr.span.lo()))) {
+                return None;
+            }
+            match &else_expr.kind {
+                ast::ExprKind::If(c, b, e) => {
+                    (pat, cond) = extract_pats_and_cond(c);
+                    (block, else_block, span, prefix) = (
+                        b,
+                        e.as_deref(),
+                        mk_sp(else_expr.span.lo(), span.hi()),
+                        "else ",
+                    );
+                }
+                ast::ExprKind::Block(b, None) => {
+                    rows.push(("else".to_owned(), None, value(b)?));
+                    break;
+                }
+                _ => return None,
+            }
+        }
+
+        // The values, formatted on one line each: alignment takes precedence over splitting.
+        let value_shape = Shape {
+            width: context.config.max_width(),
+            ..shape
+        };
+        let was = IN_ALIGN_GROUP.with(|c| c.replace(true));
+        let values: Option<Vec<String>> = rows
+            .iter()
+            .map(|(_, _, e)| {
+                e.rewrite(context, value_shape)
+                    .filter(|s| !s.contains('\n'))
+            })
+            .collect();
+        IN_ALIGN_GROUP.with(|c| c.set(was));
+        let mut values = values?;
+
+        let short = rows
+            .iter()
+            .all(|(_, c, e)| c.map_or(0, components) + components(e) <= MAX_LINE_COMPONENTS);
+        let aligned = rows[1..]
+            .iter()
+            .all(|(_, _, e)| branches_align(rows[0].2, e));
+        if !short && !aligned {
+            return None;
+        }
+
+        let tab = context.config.tab_spaces();
+        if aligned {
+            crate::align_columns::align_branches(&mut values, tab);
+        }
+        let width = |s: &str| crate::align::display_width(s, tab);
+        let header_w = rows.iter().map(|(h, _, _)| width(h)).max()?;
+        let value_w = values.iter().map(|v| width(v)).max()?;
+        let lines: Vec<String> = rows
+            .iter()
+            .zip(&values)
+            .map(|((h, _, _), v)| {
+                let (hp, vp) = (header_w - width(h), value_w - width(v));
+                format!("{h}{} {{ {v}{} }}", " ".repeat(hp), " ".repeat(vp))
+            })
+            .collect();
+        let line_w = header_w + value_w + 6;
+        if shape.indent.width() + line_w > context.config.max_width() {
+            return None;
+        }
+        Some(lines.join(alt_block_sep))
+    }
 }
 
 impl<'a> Rewrite for ControlFlow<'a> {
@@ -1206,6 +1387,34 @@ impl<'a> Rewrite for ControlFlow<'a> {
         if used_width == 0 {
             return Ok(cond_str);
         }
+        if self.keyword == "if" && !self.nested_if && self.else_block.is_some() {
+            if let Some(branches) = self.rewrite_one_line_branches(context, shape) {
+                return Ok(branches);
+            }
+        }
+
+        // Structural formatting: `if cond { stmt }` for a single simple statement, after a
+        // short condition on one line: at most `ONE_LINE_COND_MAX` characters (decided; the
+        // longest in the corpus is 45, `(self.div.scroll_top() - max_scroll).abs() < 3`).
+        let cond_width = last_line_width(cond_str.trim_end(), context.config.tab_spaces())
+            .saturating_sub(shape.used_width() + self.keyword.len());
+        let one_line = if !self.is_loop
+            && cond_width <= ONE_LINE_COND_MAX
+            && self
+                .inner_attributes
+                .as_ref()
+                .map_or(true, |a| a.is_empty())
+            && (cond_str.ends_with(alt_block_sep.as_ref()) || cond_str.ends_with(' '))
+            && !cond_str.trim_end().contains('\n')
+        {
+            let header = cond_str.trim_end();
+            shape
+                .offset_left_opt(last_line_width(header, context.config.tab_spaces()) + 1)
+                .and_then(|block_shape| rewrite_one_line_block(context, self.block, block_shape))
+                .map(|block_str| format!("{header} {block_str}"))
+        } else {
+            None
+        };
 
         let block_width = shape.width.saturating_sub(used_width);
         // This is used only for the empty block case: `{}`. So, we use 1 if we know
@@ -1219,7 +1428,9 @@ impl<'a> Rewrite for ControlFlow<'a> {
             width: block_width,
             ..shape
         };
-        let block_str = {
+        let block_str = if one_line.is_some() {
+            String::new()
+        } else {
             let old_val = context.is_if_else_block.replace(self.else_block.is_some());
             let old_is_loop = context.is_loop_block.replace(self.is_loop);
             let result = rewrite_block_with_visitor(
@@ -1236,7 +1447,10 @@ impl<'a> Rewrite for ControlFlow<'a> {
             result?
         };
 
-        let mut result = format!("{cond_str}{block_str}");
+        let mut result = match one_line {
+            Some(one_line) => one_line,
+            None => format!("{cond_str}{block_str}"),
+        };
 
         if let Some(else_block) = self.else_block {
             let shape = Shape::indented(shape.indent, context.config);
@@ -1258,6 +1472,17 @@ impl<'a> Rewrite for ControlFlow<'a> {
                         mk_sp(else_block.span.lo(), self.span.hi()),
                     )
                     .rewrite_result(context, shape)
+                }
+                // Structural formatting: `else { stmt }` for a single simple statement.
+                ast::ExprKind::Block(ref block, None)
+                    if let Some(block_str) = shape
+                        // 5 = `else `
+                        .offset_left_opt(5)
+                        .and_then(|block_shape| {
+                            rewrite_one_line_block(context, block, block_shape)
+                        }) =>
+                {
+                    Ok(block_str)
                 }
                 _ => {
                     last_in_chain = true;
@@ -1719,7 +1944,17 @@ pub(crate) fn rewrite_paren(
     let sub_shape = shape.offset_left(1, span)?.sub_width(1, span)?;
     let subexpr_str = subexpr.rewrite_result(context, sub_shape)?;
     let fits_single_line = !pre_comment.contains("//") && !post_comment.contains("//");
-    if fits_single_line {
+    // Structural formatting (`bool_chain_split`): a condition in parentheses that goes one operand
+    // per line has its `(` and `)` on lines of their own, the operands indented between them.
+    let is_condition = match &subexpr.kind {
+        ast::ExprKind::Binary(op, ..) => {
+            matches!(op.node, ast::BinOpKind::And | ast::BinOpKind::Or)
+        }
+        _ => false,
+    };
+    let vertical_condition =
+        context.config.bool_chain_split() && is_condition && subexpr_str.contains('\n');
+    if fits_single_line && !vertical_condition {
         Ok(format!("({pre_comment}{subexpr_str}{post_comment})"))
     } else {
         rewrite_paren_in_multi_line(context, subexpr, shape, pre_span, post_span)
@@ -1847,9 +2082,11 @@ fn rewrite_struct_lit<'a>(
     let path_str = rewrite_path(context, PathContext::Expr, qself, path, path_shape)?;
 
     let has_base_or_rest = match struct_rest {
-        ast::StructRest::None if fields.is_empty() => return Ok(format!("{path_str} {{}}")),
+        ast::StructRest::None if fields.is_empty() => {
+            return Ok(join_struct_brace(context, &path_str, "{}", shape));
+        }
         ast::StructRest::Rest(_) if fields.is_empty() => {
-            return Ok(format!("{path_str} {{ .. }}"));
+            return Ok(join_struct_brace(context, &path_str, "{ .. }", shape));
         }
         ast::StructRest::Rest(_) | ast::StructRest::Base(_) => true,
         _ => false,
@@ -1859,6 +2096,9 @@ fn rewrite_struct_lit<'a>(
     let (h_shape, v_shape) = struct_lit_shape(shape, context, path_str.len() + 3, 2, span)?;
 
     let one_line_width = h_shape.map_or(0, |shape| shape.width);
+    // Structural formatting: one field per line when there are many components.
+    let keep_vertical = context.config.struct_lit_brace_next_line()
+        && crate::one_line_blocks::struct_lit_split(fields, has_base_or_rest);
     let body_lo = context.snippet_provider.span_after(span, "{");
     let fields_str = if struct_lit_can_be_aligned(fields, has_base_or_rest)
         && context.config.struct_field_align_threshold() > 0
@@ -1898,8 +2138,14 @@ fn rewrite_struct_lit<'a>(
         };
         let rewrite = |item: &StructLitField<'_>| match *item {
             StructLitField::Regular(field) => {
+                // Structural formatting: the fields of a literal align, which takes precedence
+                // over splitting them for their components (`one_line_blocks`, decided).
+                let aligned = fields.len() >= 2;
+                let was = crate::one_line_blocks::IN_ALIGN_GROUP.with(|c| c.replace(aligned));
                 // The 1 taken from the v_budget is for the comma.
-                rewrite_field(context, field, v_shape.sub_width(1, span)?, 0)
+                let result = rewrite_field(context, field, v_shape.sub_width(1, span)?, 0);
+                crate::one_line_blocks::IN_ALIGN_GROUP.with(|c| c.set(was));
+                result
             }
             StructLitField::Base(expr) => {
                 // 2 = ..
@@ -1923,7 +2169,10 @@ fn rewrite_struct_lit<'a>(
         );
         let item_vec = items.collect::<Vec<_>>();
 
-        let tactic = struct_lit_tactic(h_shape, context, &item_vec);
+        let mut tactic = struct_lit_tactic(h_shape, context, &item_vec);
+        if keep_vertical {
+            tactic = DefinitiveListTactic::Vertical;
+        }
         let nested_shape = shape_for_tactic(tactic, h_shape, v_shape);
 
         let ends_with_comma = span_ends_with_comma(context, span);
@@ -1939,12 +2188,37 @@ fn rewrite_struct_lit<'a>(
         write_list(&item_vec, &fmt)?
     };
 
+    let one_line_width = if keep_vertical { 0 } else { one_line_width };
     let fields_str =
         wrap_struct_field(context, attrs, &fields_str, shape, v_shape, one_line_width)?;
-    Ok(format!("{path_str} {{{fields_str}}}"))
+    Ok(join_struct_brace(
+        context,
+        &path_str,
+        &format!("{{{fields_str}}}"),
+        shape,
+    ))
 
     // FIXME if context.config.indent_style() == Visual, but we run out
     // of space, we should fall back to BlockIndent.
+}
+
+/// Joins the path of a struct literal or pattern with its braces. Structural formatting
+/// (`struct_lit_brace_next_line`): the opening brace on its own line when the fields take several
+/// lines.
+pub(crate) fn join_struct_brace(
+    context: &RewriteContext<'_>,
+    path_str: &str,
+    braces: &str,
+    shape: Shape,
+) -> String {
+    if context.config.struct_lit_brace_next_line() && braces.contains('\n') {
+        format!(
+            "{path_str}{}{braces}",
+            shape.indent.to_string_with_newline(context.config)
+        )
+    } else {
+        format!("{path_str} {braces}")
+    }
 }
 
 pub(crate) fn wrap_struct_field(
@@ -1960,6 +2234,18 @@ pub(crate) fn wrap_struct_field(
             || !context.config.struct_lit_single_line()
             || fields_str.len() > one_line_width);
 
+    // Structural formatting: the commas of the fields are aligned, `sid: self.id ,`, together with
+    // the colons (`anchor_alignment`).
+    let aligned;
+    let fields_str = if should_vertical
+        && context.config.struct_lit_brace_next_line()
+        && context.config.anchor_alignment()
+    {
+        aligned = crate::overflow::align_commas_in_groups(fields_str);
+        aligned.as_str()
+    } else {
+        fields_str
+    };
     let inner_attrs = &inner_attributes(attrs);
     if inner_attrs.is_empty() {
         if should_vertical {
@@ -2368,7 +2654,7 @@ fn choose_rhs<R: Rewrite>(
     expr: &R,
     shape: Shape,
     orig_rhs: RewriteResult,
-    _rhs_kind: &RhsAssignKind<'_>,
+    rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
     has_rhs_comment: bool,
 ) -> RewriteResult {
@@ -2390,6 +2676,15 @@ fn choose_rhs<R: Rewrite>(
                 .indent
                 .block_indent(context.config)
                 .to_string_with_newline(context.config);
+            // Structural formatting (`rhs_next_line_blank`): a blank line between `let x =` and a
+            // value that goes on the next line.
+            let new_indent_str = &if context.config.rhs_next_line_blank()
+                && matches!(rhs_kind, RhsAssignKind::Expr(..))
+            {
+                format!("\n{new_indent_str}")
+            } else {
+                new_indent_str.to_string()
+            };
             let before_space_str = if has_rhs_comment { "" } else { " " };
 
             match (orig_rhs, new_rhs) {

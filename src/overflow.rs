@@ -1,6 +1,7 @@
 //! Rewrite a list some items with overflow.
 
 use std::cmp::min;
+use std::collections::HashSet;
 
 use itertools::Itertools;
 use rustc_ast::ast;
@@ -364,6 +365,225 @@ struct Context<'a> {
     one_line_width: usize,
     force_separator_tactic: Option<SeparatorTactic>,
     custom_delims: Option<(&'a str, &'a str)>,
+    // Structural formatting: put a space inside the delimiters when the list is written on one
+    // line.
+    spaced: bool,
+    // Structural formatting (`call_args_vertical`): `(` on its own line when the arguments are
+    // vertical.
+    paren_next_line: bool,
+}
+
+/// Structural formatting (`call_args_vertical`): a call with at least this many arguments is
+/// written one argument per line…
+const VERTICAL_MIN_ARGS: usize = 4;
+/// …when its arguments together, on one line, are at least this many characters.
+const VERTICAL_MIN_CHARS: usize = 57;
+
+thread_local! {
+    /// The spans of calls that are directly an argument of a call being formatted. The length
+    /// rule of `call_args_vertical` does not apply to those: `f( &format!( … ) )` stays as it is.
+    static DIRECT_CALL_ARGS: std::cell::RefCell<Vec<Span>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+thread_local! {
+    /// The bodies of match arms aligned with their neighbours: a call there is not forced one
+    /// argument per line (`aligned_arm_runs`).
+    static RELAXED_VERTICAL: std::cell::RefCell<Vec<Span>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Formats with `f`, the call that is `body` not forced one argument per line.
+pub(crate) fn with_relaxed_vertical<T>(body: Span, f: impl FnOnce() -> T) -> T {
+    RELAXED_VERTICAL.with(|r| r.borrow_mut().push(body));
+    let result = f();
+    RELAXED_VERTICAL.with(|r| r.borrow_mut().pop());
+    result
+}
+
+thread_local! {
+    /// The tuple patterns of the match arm being formatted, which are spaced (structural
+    /// formatting): they are aligned with their neighbours, `( &Method::GET, "/" ) |`.
+    static ARM_TUPLES: std::cell::RefCell<Vec<Span>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Formats a match arm pattern with `f`, its tuple patterns spaced.
+pub(crate) fn with_arm_tuples<T>(pat: &ast::Pat, f: impl FnOnce() -> T) -> T {
+    let alts = match &pat.kind {
+        ast::PatKind::Or(alts) => alts.iter().collect(),
+        _ => vec![pat],
+    };
+    let spans: Vec<Span> = alts
+        .into_iter()
+        .filter(|p| matches!(p.kind, ast::PatKind::Tuple(..)))
+        .map(|p| p.span)
+        .collect();
+    let n = spans.len();
+    ARM_TUPLES.with(|t| t.borrow_mut().extend(spans));
+    let result = f();
+    ARM_TUPLES.with(|t| {
+        let mut t = t.borrow_mut();
+        let len = t.len();
+        t.truncate(len - n);
+    });
+    result
+}
+
+thread_local! {
+    /// The spans of the arguments of the calls being formatted, with how many calls deep they
+    /// are, for `is_nested_call_arg`.
+    static CALL_ARGS: std::cell::RefCell<Vec<(Span, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// How many calls deep the call being formatted is.
+    static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Structural formatting (`call_args_vertical`): whether `span` is an argument of a call that is
+/// itself an argument of a call. A chain there splits at the length that makes arguments vertical,
+/// so it does not end in a run of closers: `Box::new( future::ok( Response::builder()…unwrap() )
+/// )`.
+pub(crate) fn is_nested_call_arg(span: Span) -> bool {
+    CALL_ARGS.with(|spans| spans.borrow().iter().any(|(s, d)| *s == span && *d >= 2))
+}
+
+/// Whether `span` is an argument of a call being formatted.
+pub(crate) fn is_call_arg(span: Span) -> bool {
+    CALL_ARGS.with(|spans| spans.borrow().iter().any(|(s, _)| *s == span))
+}
+
+/// Marks the start and the end of a chain argument on several lines in a vertical argument
+/// list, which `space_chain_args` replaces by blank lines.
+const CHAIN_ARG_START: char = '\u{E000}';
+const CHAIN_ARG_END: char = '\u{E001}';
+
+/// Structural formatting: a chain argument on several lines in a vertical argument list is set
+/// apart by a blank line before it and one after it, unless it is the first or the last argument:
+///
+/// ```text
+/// (
+///    None,
+///
+///    framed
+///       .next()
+///       .expect( "receive" ),
+/// )
+/// ```
+fn space_chain_args(items_str: &str) -> String {
+    let lines: Vec<&str> = items_str.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 4);
+    for (k, line) in lines.iter().enumerate() {
+        if line.contains(CHAIN_ARG_START) && k > 0 && out.last().map_or(false, |l| !l.is_empty()) {
+            out.push(String::new());
+        }
+        out.push(line.replace([CHAIN_ARG_START, CHAIN_ARG_END], ""));
+        if line.contains(CHAIN_ARG_END) && k + 1 < lines.len() {
+            out.push(String::new());
+        }
+    }
+    out.join("\n")
+}
+
+/// The length of a chain that is a call argument above which it splits (`is_call_arg`).
+pub(crate) const ARG_CHAIN_MAX_CHARS: usize = VERTICAL_MIN_CHARS;
+
+/// Macros that accept a trailing comma, so one can be added when their arguments are vertical.
+const TRAILING_COMMA_MACROS: &[&str] = &[
+    "assert!",
+    "assert_eq!",
+    "assert_ne!",
+    "debug_assert!",
+    "debug_assert_eq!",
+    "debug_assert_ne!",
+    "eprint!",
+    "eprintln!",
+    "format!",
+    "format_args!",
+    "panic!",
+    "print!",
+    "println!",
+    "todo!",
+    "unimplemented!",
+    "unreachable!",
+    "write!",
+    "writeln!",
+    // log and tracing
+    "trace!",
+    "debug!",
+    "info!",
+    "warn!",
+    "error!",
+    "event!",
+    "span!",
+    "trace_span!",
+    "debug_span!",
+    "info_span!",
+    "warn_span!",
+    "error_span!",
+];
+
+/// The expression of a call argument, if it is an expression.
+fn item_expr<'b>(item: &OverflowableItem<'b>) -> Option<&'b ast::Expr> {
+    match item {
+        OverflowableItem::Expr(expr) => Some(expr),
+        OverflowableItem::MacroArg(MacroArg::Expr(expr)) => Some(expr),
+        _ => None,
+    }
+}
+
+/// The call in an argument like `&format!( … )` or `foo( … )?`.
+fn direct_call(mut expr: &ast::Expr) -> Option<Span> {
+    loop {
+        match &expr.kind {
+            ast::ExprKind::AddrOf(_, _, inner)
+            | ast::ExprKind::Unary(_, inner)
+            | ast::ExprKind::Paren(inner)
+            | ast::ExprKind::Try(inner)
+            | ast::ExprKind::Await(inner, _)
+            | ast::ExprKind::Cast(inner, _) => expr = inner,
+            ast::ExprKind::Call(..)
+            | ast::ExprKind::MethodCall(..)
+            | ast::ExprKind::MacCall(..) => {
+                return Some(expr.span);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Structural formatting (`call_args_vertical`): whether the arguments of a call go one per line,
+/// whatever their width: when there are many and they are long, unless the call is itself an
+/// argument of a call.
+fn force_vertical(
+    context: &RewriteContext<'_>,
+    ident: &str,
+    items: &[OverflowableItem<'_>],
+    span: Span,
+) -> bool {
+    if items.len() < VERTICAL_MIN_ARGS {
+        return false;
+    }
+    let relaxed = RELAXED_VERTICAL.with(|r| {
+        r.borrow()
+            .iter()
+            .any(|s| s.contains(span) && s.hi() == span.hi())
+    });
+    if relaxed {
+        return false;
+    }
+    let nested = DIRECT_CALL_ARGS.with(|spans| {
+        spans
+            .borrow()
+            .iter()
+            .any(|s| s.contains(span) && s.hi() == span.hi())
+    });
+    let chars: usize = items
+        .iter()
+        .filter_map(item_expr)
+        .map(|e| context.snippet(e.span).split_whitespace().join(" ").len())
+        .sum();
+    !nested && !ident.is_empty() && chars >= VERTICAL_MIN_CHARS
 }
 
 impl<'a> Context<'a> {
@@ -379,19 +599,45 @@ impl<'a> Context<'a> {
         force_separator_tactic: Option<SeparatorTactic>,
         custom_delims: Option<(&'a str, &'a str)>,
     ) -> Context<'a> {
+        let items: Vec<_> = into_overflowable_list(items).collect();
+        let arm_tuple = ARM_TUPLES.with(|t| t.borrow().contains(&span));
+        let spaced = custom_delims.is_none()
+            && (structural_spaced(context, prefix, ident, &items)
+                || arm_tuple && context.config.spaces_within_delimiters());
+        // Width of the inner spaces, one on each side.
+        let pad = if spaced { 1 } else { 0 };
+
+        let paren_next_line = context.config.call_args_vertical()
+            && prefix == "("
+            && custom_delims.is_none()
+            && !ident.trim().is_empty()
+            && !items.is_empty()
+            && (items.iter().all(|i| item_expr(i).is_some())
+                || items
+                    .iter()
+                    .all(|i| matches!(i, OverflowableItem::MetaItemInner(..))));
+        // Attribute lists are only split when they don't fit.
+        let vertical = paren_next_line
+            && items.iter().all(|i| item_expr(i).is_some())
+            && force_vertical(context, ident.trim(), &items, span);
+
         let used_width = extra_offset(ident, shape);
         // 1 = `()`
-        let one_line_width = shape.width.saturating_sub(used_width + 2);
+        let one_line_width = if vertical {
+            0
+        } else {
+            shape.width.saturating_sub(used_width + 2 + 2 * pad)
+        };
 
         // 1 = "(" or ")"
         let one_line_shape = shape
-            .offset_left_opt(last_line_width(ident, context.config.tab_spaces()) + 1)
-            .and_then(|shape| shape.sub_width_opt(1))
+            .offset_left_opt(last_line_width(ident, context.config.tab_spaces()) + 1 + pad)
+            .and_then(|shape| shape.sub_width_opt(1 + pad))
             .unwrap_or(Shape { width: 0, ..shape });
         let nested_shape = shape_from_indent_style(context, shape, used_width + 2, used_width + 1);
         Context {
             context,
-            items: into_overflowable_list(items).collect(),
+            items,
             ident,
             one_line_shape,
             nested_shape,
@@ -402,6 +648,8 @@ impl<'a> Context<'a> {
             one_line_width,
             force_separator_tactic,
             custom_delims,
+            spaced,
+            paren_next_line,
         }
     }
 
@@ -644,7 +892,37 @@ impl<'a> Context<'a> {
         // indentation. If its first line fits on one line with the other arguments,
         // we format the function arguments horizontally.
         let tactic = self.try_overflow_last_item(&mut list_items);
-        let trailing_separator = if let Some(tactic) = self.force_separator_tactic {
+        if self.paren_next_line && tactic == DefinitiveListTactic::Vertical {
+            for (k, list_item) in list_items.iter_mut().enumerate() {
+                let is_chain = self.items.get(k).and_then(item_expr).map_or(false, |e| {
+                    matches!(
+                        e.kind,
+                        ast::ExprKind::MethodCall(..)
+                            | ast::ExprKind::Await(..)
+                            | ast::ExprKind::Field(..)
+                            | ast::ExprKind::Try(..)
+                    )
+                });
+                if let Ok(s) = &mut list_item.item {
+                    let split = s
+                        .lines()
+                        .nth(1)
+                        .map_or(false, |l| l.trim_start().starts_with('.'));
+                    if is_chain && split {
+                        *s = format!("{CHAIN_ARG_START}{s}{CHAIN_ARG_END}");
+                    }
+                }
+            }
+        }
+        let comma_macro = TRAILING_COMMA_MACROS.contains(&self.ident.trim());
+        let trailing_separator = if self.paren_next_line && self.items.len() == 1 {
+            // Structural formatting: a single argument on its own line has no comma: `(\n\targ\n)`.
+            SeparatorTactic::Never
+        } else if self.paren_next_line && (comma_macro || !self.ident.trim().ends_with('!')) {
+            // Structural formatting: a vertical list ends with a comma, also in attributes and in
+            // format-like macros. Other macros keep what is written: they may not accept one.
+            SeparatorTactic::Vertical
+        } else if let Some(tactic) = self.force_separator_tactic {
             tactic
         } else if !self.context.use_block_indent() {
             SeparatorTactic::Never
@@ -658,10 +936,14 @@ impl<'a> Context<'a> {
             _ => false,
         };
 
+        // Structural formatting: in an array, a blank line around each item on several lines, so
+        // the items stand apart (decided): `[ BuiltIn { … }, <blank> BuiltIn { … } ]`.
+        let blank = self.context.config.spaces_within_delimiters() && self.prefix == "[";
         let fmt = ListFormatting::new(self.nested_shape, self.context.config)
             .tactic(tactic)
             .trailing_separator(trailing_separator)
-            .ends_with_newline(ends_with_newline);
+            .ends_with_newline(ends_with_newline)
+            .blank_around_multiline(blank);
 
         write_list(&list_items, &fmt)
             .map(|items_str| (tactic == DefinitiveListTactic::Horizontal, items_str))
@@ -681,10 +963,11 @@ impl<'a> Context<'a> {
             _ => (self.prefix, self.suffix),
         };
 
+        let pad = if self.spaced { 1 } else { 0 };
         let extend_width = if items_str.is_empty() {
             2
         } else {
-            first_line_width(items_str) + 1
+            first_line_width(items_str) + 1 + 2 * pad
         };
         let nested_indent_str = self
             .nested_shape
@@ -704,17 +987,47 @@ impl<'a> Context<'a> {
             !self.context.use_block_indent() || (is_extendable && extend_width <= shape.width)
         } else {
             // 2 = `()`
-            let fits_one_line = items_str.len() + 2 <= shape.width;
+            let fits_one_line = items_str.len() + 2 + 2 * pad <= shape.width;
             !self.context.use_block_indent()
                 || (self.context.inside_macro() && !items_str.contains('\n') && fits_one_line)
                 || (is_extendable && extend_width <= shape.width)
         };
-        if force_single_line {
-            result.push_str(items_str);
+        // The chain argument marks only become blank lines in a vertical list.
+        let spaced_chains = self.paren_next_line && !force_single_line;
+        let unmarked;
+        let items_str = if !spaced_chains && items_str.contains([CHAIN_ARG_START, CHAIN_ARG_END]) {
+            unmarked = items_str.replace([CHAIN_ARG_START, CHAIN_ARG_END], "");
+            unmarked.as_str()
         } else {
+            items_str
+        };
+        if force_single_line {
+            if self.spaced && !items_str.is_empty() {
+                // A last item that overflows onto several lines (a closure, a block, a struct
+                // literal) gets no space before the closing delimiter: `Ok( Self\n{ .. })`.
+                result.push(' ');
+                result.push_str(items_str);
+                if !items_str.contains('\n') {
+                    result.push(' ');
+                }
+            } else {
+                result.push_str(items_str);
+            }
+        } else {
+            if self.paren_next_line {
+                // `name` / `(` / one argument per line / `)`.
+                result.truncate(result.len() - prefix.len());
+                result.push_str(&indent_str);
+                result.push_str(prefix);
+            }
             if !items_str.is_empty() {
                 result.push_str(&nested_indent_str);
-                result.push_str(items_str);
+                if self.paren_next_line {
+                    let aligned = align_commas(items_str, self.items.len());
+                    result.push_str(&space_chain_args(&aligned));
+                } else {
+                    result.push_str(items_str);
+                }
             }
             result.push_str(&indent_str);
         }
@@ -723,7 +1036,43 @@ impl<'a> Context<'a> {
     }
 
     fn rewrite(&self, shape: Shape) -> RewriteResult {
-        let (extendable, items_str) = self.rewrite_items()?;
+        let direct: Vec<Span> = if self.paren_next_line {
+            self.items
+                .iter()
+                .filter_map(item_expr)
+                .filter_map(direct_call)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let pushed = direct.len();
+        DIRECT_CALL_ARGS.with(|spans| spans.borrow_mut().extend(direct));
+        let depth = CALL_DEPTH.with(|d| d.get()) + 1;
+        let args: Vec<(Span, usize)> = if self.context.config.call_args_vertical() {
+            self.items
+                .iter()
+                .filter_map(item_expr)
+                .map(|e| (e.span, depth))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let args_pushed = args.len();
+        CALL_ARGS.with(|spans| spans.borrow_mut().extend(args));
+        CALL_DEPTH.with(|d| d.set(depth));
+        let rewritten = self.rewrite_items();
+        CALL_DEPTH.with(|d| d.set(depth - 1));
+        CALL_ARGS.with(|spans| {
+            let mut spans = spans.borrow_mut();
+            let len = spans.len();
+            spans.truncate(len - args_pushed);
+        });
+        DIRECT_CALL_ARGS.with(|spans| {
+            let mut spans = spans.borrow_mut();
+            let len = spans.len();
+            spans.truncate(len - pushed);
+        });
+        let (extendable, items_str) = rewritten?;
 
         // If we are using visual indent style and failed to format, retry with block indent.
         if !self.context.use_block_indent()
@@ -738,6 +1087,66 @@ impl<'a> Context<'a> {
 
         Ok(self.wrap_items(&items_str, shape, extendable))
     }
+}
+
+/// Pads the arguments of a vertical call so their commas line up: `f    ,` / `name ,`. Only when
+/// each argument is on one line of its own and there are no comments.
+/// `align_commas` for the fields of a struct literal, where blank lines and comments on their own
+/// lines may come between them: they end a group, and each group is aligned on its own (decided,
+/// `Peer::new`). A field with a comment on its line leaves everything as it is.
+pub(crate) fn align_commas_in_groups(items_str: &str) -> String {
+    let lines: Vec<&str> = items_str.split('\n').collect();
+    let separator = |l: &str| l.trim().is_empty() || l.trim_start().starts_with("//");
+    let field = |l: &str| l.ends_with(',') && !l.contains("//") && !l.contains("/*");
+    if !lines.iter().all(|l| separator(l) || field(l)) {
+        return items_str.to_owned();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if separator(lines[i]) {
+            out.push(lines[i].to_owned());
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < lines.len() && !separator(lines[j]) {
+            j += 1;
+        }
+        let group = lines[i..j].join("\n");
+        let aligned = if j - i >= 2 {
+            align_commas(&group, j - i)
+        } else {
+            group
+        };
+        out.extend(aligned.split('\n').map(str::to_owned));
+        i = j;
+    }
+    out.join("\n")
+}
+
+pub(crate) fn align_commas(items_str: &str, count: usize) -> String {
+    let lines: Vec<&str> = items_str.split('\n').collect();
+    let simple = lines.len() == count
+        && lines
+            .iter()
+            .all(|l| l.ends_with(',') && !l.contains("//") && !l.contains("/*"));
+    if !simple {
+        return items_str.to_owned();
+    }
+    let content: Vec<&str> = lines.iter().map(|l| &l[..l.len() - 1]).collect();
+    let width = content
+        .iter()
+        .map(|c| c.trim_start().chars().count())
+        .max()
+        .unwrap_or(0);
+    content
+        .iter()
+        .map(|c| {
+            let pad = width - c.trim_start().chars().count();
+            format!("{c}{} ,", " ".repeat(pad))
+        })
+        .join("\n")
 }
 
 fn need_block_indent(s: &str, shape: Shape) -> bool {
@@ -822,5 +1231,452 @@ pub(crate) fn maybe_get_args_offset(
         Some((all_simple, num_args_before))
     } else {
         None
+    }
+}
+
+// Structural formatting (fork only): `spaces_within_delimiters`.
+
+/// Whether a delimited list gets spaces inside its delimiters, e.g. `foo( a, b )`. Also records
+/// which nested argument lists inside it stay tight, e.g. `Add(10)` in `addr.call( Add(10) )`.
+fn structural_spaced(
+    context: &RewriteContext<'_>,
+    prefix: &str,
+    ident: &str,
+    items: &[OverflowableItem<'_>],
+) -> bool {
+    if !context.config.spaces_within_delimiters() || items.is_empty() {
+        return false;
+    }
+    match prefix {
+        // A tuple of several items is tight, `let (a, b) =`, unless an item has delimiters of its
+        // own: `( Box::new(trans), 64 )`.
+        "(" if ident.trim().is_empty() && items.len() > 1 => {
+            let mut tight = context.tight_delimited_args.borrow_mut();
+            tight.extend(items.iter().filter_map(single_simple_arg));
+            items.iter().any(|item| {
+                context
+                    .snippet_provider
+                    .span_to_snippet(item.span())
+                    .map_or(false, |s| s.contains(['(', '[', '{']))
+            })
+        }
+        "(" => {
+            // Attribute arguments: `derive( Debug, Clone )`, but a wrapper whose only argument is
+            // itself a list stays tight, `doc(cfg( feature = "x" ))`, and so does a single
+            // argument of at most 3 characters.
+            if let [OverflowableItem::MetaItemInner(meta)] = items {
+                // A nested list with one simple item, among other arguments, stays tight:
+                // `cfg_attr( nightly, feature(doc_cfg) )`.
+                if context.tight_delimited_args.borrow().contains(&meta.span()) {
+                    return false;
+                }
+                let short = context
+                    .snippet_provider
+                    .span_to_snippet(meta.span())
+                    .map_or(false, |s| s.chars().count() <= 3);
+                let wrapper = matches!(
+                    meta,
+                    ast::MetaItemInner::MetaItem(ast::MetaItem {
+                        kind: ast::MetaItemKind::List(..),
+                        ..
+                    })
+                );
+                return !short && !wrapper;
+            }
+            if items
+                .iter()
+                .any(|item| matches!(item, OverflowableItem::MetaItemInner(..)))
+            {
+                let mut tight = context.tight_delimited_args.borrow_mut();
+                for item in items {
+                    if let OverflowableItem::MetaItemInner(ast::MetaItemInner::MetaItem(
+                        ast::MetaItem {
+                            kind: ast::MetaItemKind::List(inner),
+                            ..
+                        },
+                    )) = item
+                    {
+                        if let [only] = inner.as_slice() {
+                            let simple = matches!(
+                                only,
+                                ast::MetaItemInner::Lit(..)
+                                    | ast::MetaItemInner::MetaItem(ast::MetaItem {
+                                        kind: ast::MetaItemKind::Word
+                                            | ast::MetaItemKind::NameValue(..),
+                                        ..
+                                    })
+                            );
+                            if simple {
+                                tight.insert(only.span());
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            // Generic parameters have their own rules.
+            if items.iter().any(|item| {
+                matches!(
+                    item,
+                    OverflowableItem::GenericParam(..) | OverflowableItem::PreciseCapturingArg(..)
+                )
+            }) {
+                return false;
+            }
+            let mut tight = context.tight_delimited_args.borrow_mut();
+            // A nested call is tight, whatever its arguments, so the nesting shows (decided):
+            // `exec.block_on( increment(4, exec.clone()) )`. Only the outermost call is spaced.
+            let mut lists = context.tight_lists.borrow_mut();
+            let nested = lists.contains(&items[0].span().lo());
+            // A short wrapper around a call is tight and the spaces go to the call inside, which
+            // holds the content (decided): `Ok(Some( "x" ))`, `Ok(Some(Err( e )))`.
+            let wrapper = !nested && is_wrapper(context, ident, items);
+            if !wrapper {
+                for item in items {
+                    if let Some(arg) = single_simple_arg(item) {
+                        tight.insert(arg);
+                    }
+                    mark_nested_calls(item, &mut lists);
+                }
+            }
+            if nested || wrapper {
+                return false;
+            }
+            if items.len() == 1 {
+                let span = items[0].span();
+                // A nested call with a single simple argument: `addr.call( Add(10) )`.
+                if tight.contains(&span) {
+                    return false;
+                }
+                // A single simple argument of at most 3 characters: `Err(e)`, `Ok(())`.
+                let short = context
+                    .snippet_provider
+                    .span_to_snippet(span)
+                    .map_or(false, |s| s.chars().count() <= 3);
+                if short && is_simple_item(&items[0]) {
+                    return false;
+                }
+            }
+            true
+        }
+        "<" => {
+            let mut tight = context.tight_delimited_args.borrow_mut();
+            // Inside a spaced generic list, a generic list is tight, like nested parentheses
+            // (decided): `NurseryStream< Result<Response<Wf>, PeerErr> >`.
+            if items.iter().any(|item| tight.contains(&item.span())) {
+                return false;
+            }
+            fn item_ty<'b>(item: &OverflowableItem<'b>) -> Option<&'b ast::Ty> {
+                match item {
+                    OverflowableItem::SegmentParam(SegmentParam::Type(ty)) => Some(ty),
+                    OverflowableItem::SegmentParam(SegmentParam::Binding(constraint)) => {
+                        match &constraint.kind {
+                            ast::AssocItemConstraintKind::Equality {
+                                term: ast::Term::Ty(ty),
+                            } => Some(ty),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            let spaced = items
+                .iter()
+                .any(|item| item_ty(item).is_some_and(is_generic_non_wrapper));
+            if spaced {
+                for ty in items.iter().filter_map(item_ty) {
+                    let args = generic_type_args(ty).unwrap_or_default();
+                    // Not around a qualified path, `Result< <M as Message>::Return, … >` (no
+                    // `<<`), nor around a trait object, `Arc< dyn SpawnHandle<…> + Send >`.
+                    let keep = args.iter().any(|a| {
+                        matches!(
+                            a.kind,
+                            ast::TyKind::Path(Some(_), _)
+                                | ast::TyKind::TraitObject(..)
+                                | ast::TyKind::ImplTrait(..)
+                        )
+                    });
+                    if !keep {
+                        for arg in args {
+                            tight.insert(arg.span);
+                        }
+                    }
+                }
+            }
+            spaced
+        }
+        _ => false,
+    }
+}
+
+/// The most characters of a wrapper and the call it wraps, names and `(` together, `Ok(Some(`.
+const WRAPPER_MAX: usize = 11;
+
+/// Whether a call of `ident` with `items` is a wrapper: its only argument is a call of a function
+/// or macro (not a method) of the same kind, both functions or both macros, and both names with
+/// their `(` take at most `WRAPPER_MAX` characters.
+fn is_wrapper(context: &RewriteContext<'_>, ident: &str, items: &[OverflowableItem<'_>]) -> bool {
+    let ident = ident.trim();
+    if ident.is_empty() || ident.starts_with('.') {
+        return false;
+    }
+    let expr = match items {
+        [OverflowableItem::Expr(expr)] => *expr,
+        [OverflowableItem::MacroArg(MacroArg::Expr(expr))] => &**expr,
+        _ => return false,
+    };
+    let inner = match &expr.kind {
+        ast::ExprKind::Call(func, args) if !args.is_empty() => {
+            match context.snippet_provider.span_to_snippet(func.span) {
+                Some(name) => name.to_owned(),
+                None => return false,
+            }
+        }
+        ast::ExprKind::MacCall(mac)
+            if mac.args.delim == Delimiter::Parenthesis && !mac.args.tokens.is_empty() =>
+        {
+            format!("{}!", pprust_path(&mac.path))
+        }
+        _ => return false,
+    };
+    let simple = |n: &str| {
+        n.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == '!')
+    };
+    // Not a macro around a call or the other way round (decided): `assert!( m("a", "b") )`.
+    let same_kind = ident.ends_with('!') == inner.ends_with('!');
+    same_kind && simple(ident) && simple(&inner) && ident.len() + inner.len() + 2 <= WRAPPER_MAX
+}
+
+fn pprust_path(path: &ast::Path) -> String {
+    path.segments
+        .iter()
+        .map(|s| s.ident.as_str().to_owned())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+/// Records the argument lists of the calls in the argument `item` as nested: through `&`, `*`, `!`,
+/// `?`, `.await`, casts, fields and method chains, `&format!( … )`, `addr.call( … ).await`.
+fn mark_nested_calls(item: &OverflowableItem<'_>, lists: &mut HashSet<rustc_span::BytePos>) {
+    let expr = match item {
+        OverflowableItem::Expr(expr) => *expr,
+        OverflowableItem::MacroArg(MacroArg::Expr(expr)) => &**expr,
+        _ => return,
+    };
+    let mut e = expr;
+    loop {
+        e = match &e.kind {
+            ast::ExprKind::Call(_, args) => {
+                if let Some(first) = args.first() {
+                    lists.insert(first.span.lo());
+                }
+                return;
+            }
+            ast::ExprKind::MethodCall(call) => {
+                if let Some(first) = call.args.first() {
+                    lists.insert(first.span.lo());
+                }
+                &call.receiver
+            }
+            ast::ExprKind::MacCall(mac) => {
+                if mac.args.delim == Delimiter::Parenthesis {
+                    if let Some(first) = mac.args.tokens.iter().next() {
+                        lists.insert(first.span().lo());
+                    }
+                }
+                return;
+            }
+            ast::ExprKind::AddrOf(_, _, inner)
+            | ast::ExprKind::Unary(_, inner)
+            | ast::ExprKind::Try(inner)
+            | ast::ExprKind::Await(inner, _)
+            | ast::ExprKind::Cast(inner, _)
+            | ast::ExprKind::Field(inner, _)
+            | ast::ExprKind::Paren(inner) => inner,
+            _ => return,
+        };
+    }
+}
+
+/// When `item` is itself a call, tuple struct or tuple struct pattern with a single simple
+/// argument, the span of that argument.
+fn single_simple_arg(item: &OverflowableItem<'_>) -> Option<Span> {
+    let expr = match item {
+        OverflowableItem::Expr(expr) => Some(*expr),
+        OverflowableItem::MacroArg(MacroArg::Expr(expr)) => Some(&**expr),
+        _ => None,
+    };
+    if let Some(expr) = expr {
+        let args = match &expr.kind {
+            ast::ExprKind::Call(_, args) => args,
+            ast::ExprKind::MethodCall(call) => &call.args,
+            _ => return None,
+        };
+        return match &args[..] {
+            [arg] if is_structural_simple_expr(arg) => Some(arg.span),
+            _ => None,
+        };
+    }
+    let pat = match item {
+        OverflowableItem::Pat(pat) => *pat,
+        OverflowableItem::TuplePatField(TuplePatField::Pat(pat)) => *pat,
+        OverflowableItem::MacroArg(MacroArg::Pat(pat)) => &**pat,
+        _ => return None,
+    };
+    match &pat.kind {
+        ast::PatKind::TupleStruct(_, _, pats) => match &pats[..] {
+            [arg] if is_structural_simple_pat(arg) => Some(arg.span),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A list item that is an identifier, path, literal or `()`, as an expression or a pattern.
+fn is_simple_item(item: &OverflowableItem<'_>) -> bool {
+    match item {
+        OverflowableItem::Expr(expr) => is_structural_simple_expr(expr),
+        OverflowableItem::MacroArg(MacroArg::Expr(expr)) => is_structural_simple_expr(expr),
+        OverflowableItem::Pat(pat) => is_structural_simple_pat(pat),
+        OverflowableItem::TuplePatField(TuplePatField::Pat(pat)) => is_structural_simple_pat(pat),
+        OverflowableItem::MacroArg(MacroArg::Pat(pat)) => is_structural_simple_pat(pat),
+        _ => false,
+    }
+}
+
+/// An identifier, path, literal or `()`.
+fn is_structural_simple_expr(expr: &ast::Expr) -> bool {
+    match &expr.kind {
+        ast::ExprKind::Path(None, _) | ast::ExprKind::Lit(..) | ast::ExprKind::Underscore => true,
+        ast::ExprKind::Tup(elems) => elems.is_empty(),
+        _ => false,
+    }
+}
+
+/// A binding without sub-pattern, `_`, `..`, a path, a literal or `()`.
+fn is_structural_simple_pat(pat: &ast::Pat) -> bool {
+    match &pat.kind {
+        ast::PatKind::Ident(_, _, None)
+        | ast::PatKind::Wild
+        | ast::PatKind::Rest
+        | ast::PatKind::Path(None, _) => true,
+        ast::PatKind::Expr(expr) => is_structural_simple_expr(expr),
+        ast::PatKind::Tuple(pats) => pats.is_empty(),
+        _ => false,
+    }
+}
+
+/// The type arguments of the last path segment of `ty`: `Event` in `Sender<Event>`.
+fn generic_type_args(ty: &ast::Ty) -> Option<Vec<&ast::Ty>> {
+    let ast::TyKind::Path(_, path) = &ty.kind else {
+        return None;
+    };
+    let Some(ast::GenericArgs::AngleBracketed(args)) = path.segments.last()?.args.as_deref() else {
+        return None;
+    };
+    Some(
+        args.args
+            .iter()
+            .filter_map(|arg| match arg {
+                ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty)) => Some(&**ty),
+                ast::AngleBracketedArg::Constraint(ast::AssocItemConstraint {
+                    kind:
+                        ast::AssocItemConstraintKind::Equality {
+                            term: ast::Term::Ty(ty),
+                        },
+                    ..
+                }) => Some(&**ty),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// The path of a trait bound with generic arguments, `Future<Output = ()>`, or of a closure trait
+/// with arguments or a return type, `FnOnce() -> R`.
+fn generic_bound(bound: &ast::GenericBound) -> Option<&ast::Path> {
+    let ast::GenericBound::Trait(poly) = bound else {
+        return None;
+    };
+    let path = &poly.trait_ref.path;
+    let generic = match path.segments.last().and_then(|seg| seg.args.as_deref()) {
+        Some(ast::GenericArgs::AngleBracketed(args)) => !args.args.is_empty(),
+        Some(ast::GenericArgs::Parenthesized(args)) => {
+            !args.inputs.is_empty() || matches!(args.output, ast::FnRetTy::Ty(..))
+        }
+        _ => false,
+    };
+    generic.then_some(path)
+}
+
+/// The type of a generic argument: `T` in `<T>` and in `<Item = T>`.
+fn generic_arg_ty(arg: &ast::AngleBracketedArg) -> Option<&ast::Ty> {
+    match arg {
+        ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty)) => Some(ty),
+        ast::AngleBracketedArg::Constraint(ast::AssocItemConstraint {
+            kind:
+                ast::AssocItemConstraintKind::Equality {
+                    term: ast::Term::Ty(ty),
+                },
+            ..
+        }) => Some(ty),
+        _ => None,
+    }
+}
+
+/// A type with generic arguments, or a qualified path like `<T as Trait>::Assoc`.
+fn is_generic(ty: &ast::Ty) -> bool {
+    match &ty.kind {
+        // A trait object or `impl Trait` with a generic trait, `dyn Future<Output = ()> + Send`,
+        // or a closure trait with more than `Fn()`: `dyn FnOnce() -> R`, `dyn Fn() + Send`.
+        ast::TyKind::TraitObject(bounds, _) | ast::TyKind::ImplTrait(_, bounds) => {
+            let closure = |b: &ast::GenericBound| {
+                matches!(b, ast::GenericBound::Trait(poly) if poly.trait_ref.path.segments.last()
+                    .and_then(|seg| seg.args.as_deref())
+                    .is_some_and(|a| matches!(a, ast::GenericArgs::Parenthesized(..))))
+            };
+            bounds.iter().any(|b| generic_bound(b).is_some())
+                || (bounds.len() > 1 && bounds.iter().any(closure))
+        }
+        ast::TyKind::Path(Some(_), _) => true,
+        ast::TyKind::Path(None, path) => matches!(
+            path.segments.last().and_then(|seg| seg.args.as_deref()),
+            Some(ast::GenericArgs::AngleBracketed(args)) if !args.args.is_empty()
+        ),
+        _ => false,
+    }
+}
+
+/// A generic type that is not just a wrapper. A wrapper has a single argument that is itself
+/// generic, like `Option<Sender<Event>>`. The list around a non-wrapper gets spaces:
+/// `Vec<Option< Sender<Event> >>`, `Poll< io::Result<usize> >`.
+fn is_generic_non_wrapper(ty: &ast::Ty) -> bool {
+    if !is_generic(ty) {
+        return false;
+    }
+    // A trait object is a wrapper like a path, when it is only a trait with a single generic
+    // argument: `dyn Relay<Box<X>>`. With more bounds it is not: `dyn Future<Output = X> + Send`.
+    if let ast::TyKind::TraitObject(bounds, _) | ast::TyKind::ImplTrait(_, bounds) = &ty.kind {
+        let wrapper = |path: &ast::Path| match path.segments.last().and_then(|s| s.args.as_deref())
+        {
+            Some(ast::GenericArgs::AngleBracketed(args)) => match &args.args[..] {
+                [arg] => generic_arg_ty(arg).map_or(false, is_generic),
+                _ => false,
+            },
+            _ => false,
+        };
+        return bounds.len() > 1 || bounds.iter().filter_map(generic_bound).any(|p| !wrapper(p));
+    }
+    let ast::TyKind::Path(None, path) = &ty.kind else {
+        return true;
+    };
+    let arg_count = match path.segments.last().and_then(|seg| seg.args.as_deref()) {
+        Some(ast::GenericArgs::AngleBracketed(args)) => args.args.len(),
+        _ => 0,
+    };
+    match generic_type_args(ty).as_deref() {
+        Some([inner]) if arg_count == 1 => !is_generic(inner),
+        _ => true,
     }
 }

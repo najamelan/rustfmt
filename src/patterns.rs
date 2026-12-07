@@ -4,7 +4,9 @@ use rustc_span::{BytePos, Span};
 use crate::comment::{FindUncommented, combine_strs_with_missing_comments};
 use crate::config::StyleEdition;
 use crate::config::lists::*;
-use crate::expr::{can_be_overflowed_expr, rewrite_unary_prefix, wrap_struct_field};
+use crate::expr::{
+    can_be_overflowed_expr, join_struct_brace, rewrite_unary_prefix, wrap_struct_field,
+};
 use crate::lists::{
     ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, shape_for_tactic,
     struct_lit_formatting, struct_lit_shape, struct_lit_tactic, write_list,
@@ -355,7 +357,7 @@ fn rewrite_struct_pat(
     let path_str = rewrite_path(context, PathContext::Expr, qself, path, path_shape)?;
 
     if fields.is_empty() && !ellipsis {
-        return Ok(format!("{path_str} {{}}"));
+        return Ok(join_struct_brace(context, &path_str, "{}", shape));
     }
 
     let (ellipsis_str, terminator) = if ellipsis { (", ..", "..") } else { ("", "}") };
@@ -389,7 +391,13 @@ fn rewrite_struct_pat(
     );
     let item_vec = items.collect::<Vec<_>>();
 
-    let tactic = struct_lit_tactic(h_shape, context, &item_vec);
+    // Structural formatting: one field per line when there are many components.
+    let keep_vertical = context.config.struct_lit_brace_next_line()
+        && crate::one_line_blocks::struct_pat_split(fields, ellipsis);
+    let mut tactic = struct_lit_tactic(h_shape, context, &item_vec);
+    if keep_vertical {
+        tactic = DefinitiveListTactic::Vertical;
+    }
     let nested_shape = shape_for_tactic(tactic, h_shape, v_shape);
     let fmt = struct_lit_formatting(nested_shape, tactic, context, false);
 
@@ -420,8 +428,14 @@ fn rewrite_struct_pat(
     }
 
     // ast::Pat doesn't have attrs so use &[]
+    let one_line_width = if keep_vertical { 0 } else { one_line_width };
     let fields_str = wrap_struct_field(context, &[], &fields_str, shape, v_shape, one_line_width)?;
-    Ok(format!("{path_str} {{{fields_str}}}"))
+    Ok(join_struct_brace(
+        context,
+        &path_str,
+        &format!("{{{fields_str}}}"),
+        shape,
+    ))
 }
 
 impl Rewrite for PatField {

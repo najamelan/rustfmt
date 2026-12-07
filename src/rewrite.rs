@@ -1,6 +1,7 @@
 // A generic trait to abstract the rewriting of an element (of the AST).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use rustc_span::Span;
@@ -125,6 +126,12 @@ pub(crate) struct RewriteContext<'a> {
     pub(crate) report: FormatReport,
     pub(crate) skip_context: SkipContext,
     pub(crate) skipped_range: Rc<RefCell<Vec<(usize, usize)>>>,
+    // Structural formatting (fork only): spans of the single simple argument of nested delimited
+    // lists that stay tight under `spaces_within_delimiters`, e.g. `10` in `addr.call( Add(10) )`.
+    pub(crate) tight_delimited_args: Rc<RefCell<HashSet<Span>>>,
+    // Structural formatting: where the first argument of nested calls starts: those argument lists
+    // are tight, `foo( bar(a, b) )`.
+    pub(crate) tight_lists: Rc<RefCell<HashSet<rustc_span::BytePos>>>,
 }
 
 pub(crate) struct InsideMacroGuard {

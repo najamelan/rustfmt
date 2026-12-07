@@ -469,6 +469,226 @@ fn idempotence_tests() {
     });
 }
 
+// Structural formatting tests (this fork only). Files in `tests/structural_formatting/target` must
+// be left unchanged, and files in `tests/structural_formatting/source` must format to their
+// counterpart in
+// `tests/structural_formatting/target`. Kept apart from `tests/source` and `tests/target` so the
+// upstream test suites are unaffected.
+#[nightly_only_test]
+#[test]
+fn structural_formatting_tests() {
+    init_log();
+    run_test_with(&TestSetting::default(), || {
+        let mut files = get_test_files(Path::new("tests/structural_formatting/source"), true);
+        files.append(&mut get_test_files(
+            Path::new("tests/structural_formatting/target"),
+            true,
+        ));
+        let (_reports, count, fails) = check_files(files, &None);
+
+        println!("Ran {} structural formatting tests.", count);
+        assert!(count > 0, "No structural formatting tests found");
+        assert_eq!(fails, 0, "{} structural formatting tests failed", fails);
+    });
+}
+
+/// Structural formatting: the vetted files with their whitespace removed, as far as the code
+/// allows. A line comment keeps its line, and a blank line stays as one blank line: between
+/// statements the author decides on 0 or 1 (STYLE.md §4).
+fn minify(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let delim = |c: char| "()[]{},;".contains(c);
+    let mut out = String::new();
+    // Whitespace was skipped since the last token.
+    let mut gap = false;
+    let mut i = 0;
+    let push = |out: &mut String, tok: &str, gap: &mut bool| {
+        if let (Some(last), Some(first)) = (out.chars().last(), tok.chars().next()) {
+            let needed = if word(last) && word(first) {
+                true
+            } else if last == '\n' || delim(last) || delim(first) {
+                false
+            } else {
+                // Two punctuation tokens could merge: `- -x`, `& &x`, `< <`.
+                !word(last) && !word(first) || first == '\'' || last == '\''
+            };
+            if *gap && needed {
+                out.push(' ');
+            }
+        }
+        out.push_str(tok);
+        *gap = false;
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
+        let start = i;
+        if c.is_whitespace() {
+            let n = chars[i..].iter().take_while(|c| c.is_whitespace()).count();
+            let blank = chars[i..i + n].iter().filter(|&&c| c == '\n').count() >= 2;
+            if blank && !out.is_empty() {
+                let trailing = out.chars().rev().take_while(|&c| c == '\n').count();
+                out.push_str(&"\n".repeat(2usize.saturating_sub(trailing)));
+            }
+            gap = true;
+            i += n;
+            continue;
+        }
+        if rest.starts_with("//") {
+            // A comment that starts a line keeps starting one.
+            let own_line = chars[..start]
+                .iter()
+                .rev()
+                .take_while(|c| c.is_whitespace())
+                .any(|&c| c == '\n');
+            if own_line && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            let tok: String = chars[start..i].iter().collect();
+            push(&mut out, &tok, &mut gap);
+            out.push('\n');
+            continue;
+        }
+        if rest.starts_with("/*") {
+            let mut depth = 0;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == '"' || ((c == 'r' || c == 'b') && raw_or_byte_string(&chars[i..])) {
+            // A string, raw string or byte string: kept as written.
+            while chars[i] != '"' && chars[i] != '#' {
+                i += 1;
+            }
+            let hashes = chars[i..].iter().take_while(|&&h| h == '#').count();
+            let raw = hashes > 0 || (i > start && chars[start..i].contains(&'r'));
+            i += hashes + 1;
+            loop {
+                if !raw && chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' && chars[i + 1..].iter().take(hashes).all(|&h| h == '#') {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+        } else if c == '\'' {
+            // A char literal or a lifetime.
+            if chars.get(i + 1) == Some(&'\\') {
+                i += 2;
+                while chars[i] != '\'' {
+                    i += 1;
+                }
+                i += 1;
+            } else if chars.get(i + 2) == Some(&'\'') {
+                i += 3;
+            } else {
+                i += 1;
+                while i < chars.len() && word(chars[i]) {
+                    i += 1;
+                }
+            }
+        } else if word(c) {
+            while i < chars.len() && word(chars[i]) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        let tok: String = chars[start..i].iter().collect();
+        push(&mut out, &tok, &mut gap);
+    }
+    out.push('\n');
+    out
+}
+
+/// Whether `chars` starts a raw string or a byte string: `r"`, `r#"`, `b"`, `br"`, `br#"`.
+fn raw_or_byte_string(chars: &[char]) -> bool {
+    let prefix = chars.iter().take_while(|&&c| c == 'b' || c == 'r').count();
+    let hashes = chars[prefix..].iter().take_while(|&&c| c == '#').count();
+    let known = matches!(&chars[..prefix], ['r'] | ['b'] | ['b', 'r']);
+    known && chars.get(prefix + hashes) == Some(&'"') && (hashes == 0 || chars[prefix - 1] == 'r')
+}
+
+/// Structural formatting: formats `text` with `config`, to stdout.
+fn format_to_string(text: String, mut config: Config) -> String {
+    config.set().emit_mode(EmitMode::Stdout);
+    let mut buf: Vec<u8> = vec![];
+    {
+        let mut session = Session::new(config, Some(&mut buf));
+        session.format(Input::Text(text)).unwrap();
+    }
+    let output = String::from_utf8(buf).unwrap();
+    output
+        .strip_prefix("<stdin>:\n\n")
+        .unwrap_or(&output)
+        .to_owned()
+}
+
+/// Structural formatting: each vetted file, turned into another input by `prepare`, formats back to
+/// the vetted file, so the output does not depend on how the input was laid out.
+fn check_vetted_from(what: &str, prepare: impl Fn(&str) -> String) {
+    let files = get_test_files(Path::new("tests/structural_formatting/target"), true);
+    assert!(!files.is_empty(), "No structural formatting tests found");
+    let mut failures = HashMap::new();
+    for file in files {
+        let expected = fs::read_to_string(&file).expect("couldn't read target");
+        let config = read_config(&file).expect("config should be valid");
+        let output = format_to_string(prepare(&expected), config);
+        if let Some(diff) = Diff::from_output(&expected, &output) {
+            failures.insert(file.clone(), diff);
+        }
+    }
+    if !failures.is_empty() {
+        let n = failures.len();
+        print_mismatches_default_message(failures);
+        panic!("{n} structural formatting tests do not give the vetted file from {what}");
+    }
+}
+
+/// Structural formatting: formatting a vetted file with its whitespace removed gives the vetted
+/// file.
+#[nightly_only_test]
+#[test]
+fn structural_formatting_minified_tests() {
+    init_log();
+    run_test_with(&TestSetting::default(), || {
+        check_vetted_from("the minified file", minify)
+    });
+}
+
+/// Structural formatting: formatting a vetted file after stock rustfmt formatted it gives the
+/// vetted file.
+#[nightly_only_test]
+#[test]
+fn structural_formatting_from_stock_tests() {
+    init_log();
+    run_test_with(&TestSetting::default(), || {
+        check_vetted_from("the stock layout", |text| {
+            let mut config = Config::default();
+            config.set().edition(Edition::Edition2024);
+            config.set().style_edition(StyleEdition::Edition2024);
+            format_to_string(text.to_owned(), config)
+        })
+    });
+}
+
 // Run rustfmt on itself. This operation must be idempotent. We also check that
 // no warnings are emitted.
 // Issue-3443: these tests require nightly

@@ -1783,7 +1783,11 @@ pub(crate) fn recover_comment_removed(
                 )],
             );
         }
-        snippet.to_owned()
+        // Structural formatting (`normalize_input`): as it was written, not as normalized.
+        context
+            .psess
+            .original_text(span)
+            .unwrap_or_else(|| snippet.to_owned())
     } else {
         new
     }

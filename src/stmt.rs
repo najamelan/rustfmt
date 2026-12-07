@@ -48,6 +48,11 @@ impl<'a> Stmt<'a> {
         }
     }
 
+    /// Whether it is the last statement of its block.
+    pub(crate) fn is_last(&self) -> bool {
+        self.is_last
+    }
+
     pub(crate) fn from_ast_node(inner: &'a ast::Stmt, is_last: bool) -> Self {
         Stmt { inner, is_last }
     }
@@ -98,12 +103,19 @@ impl<'a> Rewrite for Stmt<'a> {
         context: &RewriteContext<'_>,
         shape: Shape,
     ) -> crate::rewrite::RewriteResult {
-        let expr_type =
-            if context.config.style_edition() >= StyleEdition::Edition2024 && self.is_last_expr() {
-                ExprType::SubExpression
-            } else {
-                ExprType::Statement
-            };
+        // Structural formatting: an `if` / `else` that is the value of its block is a statement,
+        // on at least 2 lines (decided), in every style edition: a sub-expression may go on one.
+        let tail_if = context.config.one_line_simple_blocks()
+            && matches!(&self.as_ast_node().kind,
+                ast::StmtKind::Expr(e) if matches!(e.kind, ast::ExprKind::If(_, _, Some(_))));
+        let expr_type = if context.config.style_edition() >= StyleEdition::Edition2024
+            && self.is_last_expr()
+            && !tail_if
+        {
+            ExprType::SubExpression
+        } else {
+            ExprType::Statement
+        };
         format_stmt(
             context,
             shape,

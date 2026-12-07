@@ -148,7 +148,59 @@ pub(crate) fn rewrite_chain(
 ) -> RewriteResult {
     let chain = Chain::from_ast(expr, context);
     debug!("rewrite_chain {:?} {:?}", chain, shape);
+    // Structural formatting: a chain nested in call arguments splits sooner
+    // (`overflow::is_nested_call_arg`).
+    let arg = crate::overflow::is_nested_call_arg(expr.span);
+    let was = ARG_CHAIN.with(|a| a.replace(arg));
+    // A chain that is a call argument has no blank line after its root: the argument list sets
+    // it apart (`overflow::space_chain_args`).
+    let in_args = crate::overflow::is_call_arg(expr.span);
+    let was_in_args = IN_ARGS.with(|a| a.replace(in_args));
+    // A chain of more than `MAX_LINE_COMPONENTS` components and at least `SPLIT_MIN_CALLS` calls
+    // is split when it is longer than `SPLIT_MIN_WIDTH` (decided).
+    let split = context.config.one_line_simple_blocks()
+        && !IN_CONDITION.with(|c| c.get())
+        && !crate::one_line_blocks::IN_ALIGN_GROUP.with(|c| c.get())
+        && chain_calls(expr) >= SPLIT_MIN_CALLS
+        && crate::one_line_blocks::components(expr) > crate::one_line_blocks::MAX_LINE_COMPONENTS;
+    let was_split = SPLIT_CHAIN.with(|a| a.replace(split));
+    let result = rewrite_chain_inner(chain, context, shape);
+    ARG_CHAIN.with(|a| a.set(was));
+    IN_ARGS.with(|a| a.set(was_in_args));
+    SPLIT_CHAIN.with(|a| a.set(was_split));
+    result
+}
 
+/// Structural formatting: a chain with many components is split only with at least this many
+/// calls, the root's included: `builder().with_max_level( … ).init()` (decided)…
+const SPLIT_MIN_CALLS: usize = 3;
+/// …and when it is longer than this on one line: `self.map.read().values().any( … )` stays.
+const SPLIT_MIN_WIDTH: usize = 70;
+
+/// The calls of a chain: its method calls, and a call on its root.
+fn chain_calls(expr: &ast::Expr) -> usize {
+    match &expr.kind {
+        ast::ExprKind::MethodCall(call) => 1 + chain_calls(&call.receiver),
+        ast::ExprKind::Call(..) => 1,
+        ast::ExprKind::Await(inner, _)
+        | ast::ExprKind::Try(inner)
+        | ast::ExprKind::Field(inner, _) => chain_calls(inner),
+        _ => 0,
+    }
+}
+
+thread_local! {
+    /// Whether a condition of `if`, `while` or `match` is being formatted.
+    pub(crate) static IN_CONDITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the chain being formatted is nested in call arguments.
+    static ARG_CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the chain being formatted is a call argument.
+    static IN_ARGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the chain being formatted has too many components for one line.
+    static SPLIT_CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rewrite_chain_inner(chain: Chain, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
     // If this is just an expression with some `?`s, then format it trivially and
     // return early.
     if chain.children.is_empty() {
@@ -747,7 +799,12 @@ impl<'a> ChainFormatterShared<'a> {
         let one_line_budget = if self.child_count == 1 {
             shape.width
         } else {
-            min(shape.width, context.config.chain_width())
+            let width = if ARG_CHAIN.with(|a| a.get()) {
+                crate::overflow::ARG_CHAIN_MAX_CHARS
+            } else {
+                context.config.chain_width()
+            };
+            min(shape.width, width)
         }
         .saturating_sub(almost_total);
 
@@ -780,7 +837,11 @@ impl<'a> ChainFormatterShared<'a> {
                     // 1. The entire chain fits in a single line except the last child.
                     // 2. `last_child_str.lines().count() >= 5`.
                     let line_count = rw.lines().count();
-                    let could_fit_single_line = first_line_width(&rw) <= one_line_budget;
+                    // Structural formatting: a chain of many components is split when it is long
+                    // too (`one_line_blocks::MAX_LINE_COMPONENTS`, decided).
+                    let long = almost_total + first_line_width(&rw) > SPLIT_MIN_WIDTH;
+                    let split = SPLIT_CHAIN.with(|a| a.get()) && long;
+                    let could_fit_single_line = first_line_width(&rw) <= one_line_budget && !split;
                     if could_fit_single_line && line_count >= 5 {
                         last_subexpr_str = Some(rw);
                         self.fits_single_line = all_in_one_line;
@@ -846,13 +907,23 @@ impl<'a> ChainFormatterShared<'a> {
         let children_iter = self.children.iter();
         let iter = rewrite_iter.zip(children_iter);
 
+        // Structural formatting (`chain_blank_after_root`): a chain on several lines has a blank
+        // line between its root and its first call.
+        let mut blank = !self.fits_single_line
+            && context.config.chain_blank_after_root()
+            && !IN_ARGS.with(|a| a.get());
         for (rewrite, chain_item) in iter {
             match chain_item.kind {
                 ChainItemKind::Comment(_, CommentPosition::SameLine) => result.push(' '),
                 ChainItemKind::Comment(_, CommentPosition::DifferentLine) => {
                     result.push_str(&connector)
                 }
-                _ => result.push_str(&connector),
+                _ => {
+                    if std::mem::take(&mut blank) {
+                        result.push('\n');
+                    }
+                    result.push_str(&connector)
+                }
             }
             result.push_str(rewrite);
         }
@@ -904,6 +975,60 @@ impl<'a> ChainFormatter for ChainFormatterBlock<'a> {
             self.shared.children = &self.shared.children[1..];
             if self.shared.children.is_empty() {
                 break;
+            }
+        }
+        // Structural formatting: a short root keeps a first call whose last argument is a block
+        // on its line: `exec.spawn( async` / `{ … }).expect( "spawn task" );`. A vertical chain
+        // would indent the whole block one more level and gain nothing (decided).
+        // Only for a plain root (`exec`, `self.exec`, `AsyncStd`) and a last argument that is a
+        // block or a closure, formatted as a block: a closure gets its braces when its body takes
+        // several lines, so whether they were written does not count.
+        let plain_root = !root_rewrite.contains(['\n', '(', '[', '!']);
+        if context.config.chain_after_closing_brace() && plain_root && !root_ends_with_block {
+            let block_arg = |args: &ThinVec<Box<ast::Expr>>| {
+                args.last().is_some_and(|a| match &a.kind {
+                    ast::ExprKind::Block(..) | ast::ExprKind::Gen(..) => true,
+                    ast::ExprKind::Closure(..) => true,
+                    _ => false,
+                })
+            };
+            if let Some(item) = self.shared.children.first() {
+                let joined = match &item.kind {
+                    ChainItemKind::MethodCall(_, _, args) if block_arg(args) => shape
+                        .offset_left_opt(root_rewrite.len())
+                        .and_then(|s| item.rewrite_result(context, s).ok())
+                        .filter(|rw| {
+                            let last = rw.lines().last().unwrap_or("").trim();
+                            rw.contains('\n') && (last == "})" || last == "}")
+                        }),
+                    _ => None,
+                };
+                if let Some(rw) = joined {
+                    root_rewrite.push_str(&rw);
+                    root_ends_with_block = true;
+                    self.shared.children = &self.shared.children[1..];
+                }
+            }
+        }
+        // Structural formatting: `}.boxed()`, the first call goes on the line of a closing brace.
+        if context.config.chain_after_closing_brace()
+            && root_ends_with_block
+            && root_rewrite.contains('\n')
+            && root_rewrite.trim_end().ends_with(['}', ')'])
+        {
+            // As many calls as fit: `}.instrument( span ).boxed()`.
+            while let Some(item) = self.shared.children.first() {
+                let last = trimmed_last_line_width(&root_rewrite);
+                let joined = match item.kind {
+                    ChainItemKind::Comment(..) => None,
+                    _ => shape
+                        .offset_left_opt(last)
+                        .and_then(|s| item.rewrite_result(context, s).ok())
+                        .filter(|rw| !rw.contains('\n')),
+                };
+                let Some(rw) = joined else { break };
+                root_rewrite.push_str(&rw);
+                self.shared.children = &self.shared.children[1..];
             }
         }
         self.shared.rewrites.push(root_rewrite);

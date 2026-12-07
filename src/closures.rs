@@ -9,6 +9,7 @@ use crate::config::lists::*;
 use crate::expr::{block_contains_comment, is_simple_block, is_unsafe_block, rewrite_cond};
 use crate::items::{span_hi_for_param, span_lo_for_param};
 use crate::lists::{ListFormatting, Separator, definitive_tactic, itemize_list, write_list};
+use crate::one_line_blocks::join_block_prefix;
 use crate::overflow::OverflowableItem;
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
 use crate::shape::Shape;
@@ -40,6 +41,59 @@ pub(crate) fn rewrite_closure(
     context: &RewriteContext<'_>,
     shape: Shape,
 ) -> RewriteResult {
+    let rewrite = |context| {
+        rewrite_closure_inner(
+            binder,
+            constness,
+            capture,
+            coroutine_marker,
+            movability,
+            fn_decl,
+            body,
+            span,
+            context,
+            shape,
+        )
+    };
+    let Some(comment) = head_comment(context, span, body) else {
+        return rewrite(context);
+    };
+    // Structural formatting: a comment after the head of a closure whose block starts on the next
+    // line stays there, `move || // setup`.
+    let rw = rewrite(context)?;
+    match rw.split_once('\n') {
+        Some((head, rest))
+            if head.trim_end().ends_with('|') && rest.trim_start().starts_with('{') =>
+        {
+            Ok(format!("{} {comment}\n{rest}", head.trim_end()))
+        }
+        _ => Err(RewriteError::Unknown),
+    }
+}
+
+/// A `//` comment alone between the head of a closure and its block body: `move || // setup`.
+fn head_comment(context: &RewriteContext<'_>, span: Span, body: &ast::Expr) -> Option<String> {
+    if !matches!(body.kind, ast::ExprKind::Block(..)) {
+        return None;
+    }
+    let head = context.snippet(crate::utils::mk_sp(span.lo(), body.span.lo()));
+    let after = head[head.rfind('|')? + 1..].trim();
+    let single_line = after.starts_with("//") && !after.contains('\n');
+    single_line.then(|| after.to_owned())
+}
+
+fn rewrite_closure_inner(
+    binder: &ast::ClosureBinder,
+    constness: ast::Const,
+    capture: ast::CaptureBy,
+    coroutine_marker: &Option<ast::CoroutineMarker>,
+    movability: ast::Movability,
+    fn_decl: &ast::FnDecl,
+    body: &ast::Expr,
+    span: Span,
+    context: &RewriteContext<'_>,
+    shape: Shape,
+) -> RewriteResult {
     debug!("rewrite_closure {:?}", body);
 
     let (prefix, extra_offset) = rewrite_closure_fn_decl(
@@ -56,6 +110,18 @@ pub(crate) fn rewrite_closure(
     )?;
     // 1 = space between `|...|` and body.
     let body_shape = shape.offset_left(extra_offset, span)?;
+
+    // Structural formatting: an `if` / `else` body goes in a block, on at least 2 lines like any
+    // `if` / `else` that is a statement or the value of a block (decided), unless the closure is
+    // in a line that aligns with its neighbours.
+    let inner = get_inner_expr(body, &prefix, context);
+    if context.config.one_line_simple_blocks()
+        && !crate::one_line_blocks::IN_ALIGN_GROUP.with(|c| c.get())
+        && !context.inside_macro()
+        && matches!(inner.kind, ast::ExprKind::If(_, _, Some(_)))
+    {
+        return rewrite_closure_with_block(inner, &prefix, context, body_shape);
+    }
 
     if let ast::ExprKind::Block(ref block, _) = body.kind {
         // The body of the closure is an empty block.
@@ -192,7 +258,12 @@ fn rewrite_closure_with_block(
         shape,
         false,
     )?;
-    Ok(format!("{prefix} {block}"))
+    Ok(join_block_prefix(
+        context,
+        &format!("{prefix} "),
+        &block,
+        shape.indent,
+    ))
 }
 
 // Rewrite closure with a single expression without wrapping its body with block.
@@ -232,7 +303,12 @@ fn rewrite_closure_expr(
                 Ok(rw)
             }
         })
-        .map(|rw| format!("{} {}", prefix, rw))
+        .map(|rw| match expr.kind {
+            ast::ExprKind::Block(..) => {
+                join_block_prefix(context, &format!("{prefix} "), &rw, shape.indent)
+            }
+            _ => format!("{} {}", prefix, rw),
+        })
 }
 
 // Rewrite closure whose body is block.
@@ -247,10 +323,12 @@ fn rewrite_closure_block(
         "expected a block expression"
     );
 
-    Ok(format!(
-        "{} {}",
-        prefix,
-        block.rewrite_result(context, shape)?
+    let block_str = block.rewrite_result(context, shape)?;
+    Ok(join_block_prefix(
+        context,
+        &format!("{prefix} "),
+        &block_str,
+        shape.indent,
     ))
 }
 

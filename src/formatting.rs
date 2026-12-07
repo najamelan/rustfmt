@@ -115,6 +115,15 @@ fn format_project<T: FormatHandler>(
     if config.skip_children() && psess.ignore_file(&main_file) {
         return Ok(FormatReport::new());
     }
+    // Structural formatting (`normalize_input`): the standard input is normalized like files.
+    let input = match input {
+        Input::Text(text) if config.normalize_input() => {
+            let (normalized, map) = crate::normalize::normalize_mapped(&text);
+            psess.set_original_stdin(text, map);
+            Input::Text(normalized)
+        }
+        input => input,
+    };
 
     // Parse the crate.
     let mut report = FormatReport::new();
@@ -210,6 +219,12 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         is_macro_def: bool,
     ) -> Result<(), ErrorKind> {
         let snippet_provider = self.psess.snippet_provider(module.span);
+        // Positions are only meaningful within one parse session.
+        crate::items::ONE_LINE_IMPLS.with(|s| s.borrow_mut().clear());
+        crate::items::SIMILAR_WHERE_IMPLS.with(|s| s.borrow_mut().clear());
+        crate::blank_lines::STMT_PLAN.with(|p| p.borrow_mut().clear());
+        crate::blank_lines::ALIGN_GROUPS.with(|p| p.borrow_mut().clear());
+        crate::blank_lines::BODY_LINES.with(|s| s.borrow_mut().clear());
         let mut visitor = FmtVisitor::from_psess(
             &self.psess,
             self.config,
@@ -239,6 +254,8 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         {
             source_file::append_newline(&mut visitor.buffer);
         }
+
+        crate::align::align_anchors(&mut visitor.buffer, self.config);
 
         format_lines(
             &mut visitor.buffer,

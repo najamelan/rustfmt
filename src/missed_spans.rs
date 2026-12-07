@@ -85,8 +85,20 @@ impl<'a> FmtVisitor<'a> {
         let start = self.last_pos;
 
         if start == end {
+            // Structural formatting: a single attribute goes on the item's line, also when nothing
+            // separates them, `#[async_fn]fn`.
+            if std::mem::take(&mut self.attrs_inline) {
+                self.push_str(" ");
+                return;
+            }
             // Do nothing if this is the beginning of the file.
             if !self.output_at_start() {
+                // Structural formatting: the structural blank lines do not depend on the input,
+                // also when nothing separates two nodes, `}impl`.
+                if let Some((lower, _)) = self.blank_bounds.take() {
+                    let offset = self.buffer.chars().rev().take_while(|c| *c == '\n').count();
+                    self.push_str(&"\n".repeat(lower.saturating_sub(offset)));
+                }
                 process_last_snippet(self, "", "");
             }
             return;
@@ -111,6 +123,16 @@ impl<'a> FmtVisitor<'a> {
             return;
         }
 
+        // Structural formatting: a single attribute goes on the item's line; an empty `//`
+        // separator between them is dropped.
+        if std::mem::take(&mut self.attrs_inline)
+            && snippet
+                .lines()
+                .all(|l| l.trim().is_empty() || l.trim() == "//")
+        {
+            self.push_str(" ");
+            return;
+        }
         if snippet.trim().is_empty() && !out_of_file_lines_range!(self, span) {
             // Keep vertical spaces within range.
             self.push_vertical_spaces(count_newlines(snippet));
@@ -122,8 +144,14 @@ impl<'a> FmtVisitor<'a> {
 
     fn push_vertical_spaces(&mut self, mut newline_count: usize) {
         let offset = self.buffer.chars().rev().take_while(|c| *c == '\n').count();
-        let newline_upper_bound = self.config.blank_lines_upper_bound() + 1;
-        let newline_lower_bound = self.config.blank_lines_lower_bound() + 1;
+        // Structural formatting: `structural_blank_lines` sets the bounds for the first blank lines
+        // of the gap before a node.
+        let (lower, upper) = self.blank_bounds.take().unwrap_or((
+            self.config.blank_lines_lower_bound(),
+            self.config.blank_lines_upper_bound(),
+        ));
+        let newline_upper_bound = upper + 1;
+        let newline_lower_bound = lower + 1;
 
         if newline_count + offset > newline_upper_bound {
             if offset >= newline_upper_bound {
@@ -211,6 +239,21 @@ impl<'a> FmtVisitor<'a> {
                 );
             } else if subslice.trim().is_empty() && newline_count > 0 && within_file_lines_range {
                 // 2: blank lines.
+                // Structural formatting: a header comment of the file set off from the first item
+                // by a blank line: 3 blank lines before an item with a body, 2 before a one-line
+                // item.
+                let header = self.config.structural_blank_lines()
+                    && self.blank_prev.is_none()
+                    && offset + subslice.len() == snippet.len()
+                    && offset > 0;
+                if header {
+                    use crate::blank_lines::BlankNode::*;
+                    let n = match self.blank_next {
+                        Some(BlockItem | MajorItem | Use(true)) => 3,
+                        _ => 2,
+                    };
+                    self.blank_bounds = Some((n, n));
+                }
                 self.push_vertical_spaces(newline_count);
                 status.cur_line += newline_count;
                 // To avoid any issues with whitespace unicode chars just add the len of the slice

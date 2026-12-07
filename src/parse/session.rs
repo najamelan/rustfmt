@@ -8,8 +8,8 @@ use rustc_errors::emitter::{DynEmitter, Emitter, SilentEmitter, stderr_destinati
 use rustc_errors::{ColorConfig, Diag, DiagCtxt, DiagInner, Level as DiagnosticLevel};
 use rustc_session::parse::ParseSess as RawParseSess;
 use rustc_span::{
-    BytePos, Span,
-    source_map::{FilePathMapping, SourceMap},
+    BytePos, SourceFileHashAlgorithm, Span,
+    source_map::{FileLoader, FilePathMapping, RealFileLoader, SourceMap, SourceMapInputs},
     symbol,
 };
 
@@ -22,11 +22,73 @@ use crate::utils::starts_with_newline;
 use crate::visitor::SnippetProvider;
 use crate::{Config, ErrorKind, FileName};
 
+/// Structural formatting (`normalize_input`): a file as it was written, and where the tokens of its
+/// normalized text come from.
+struct Original {
+    text: Arc<String>,
+    map: crate::normalize::TokenMap,
+}
+
+/// The files as they were written, by path.
+#[derive(Clone, Default)]
+struct Originals(
+    Arc<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<Original>>>>,
+);
+
+impl Originals {
+    fn insert(&self, path: std::path::PathBuf, text: String, map: crate::normalize::TokenMap) {
+        let original = Arc::new(Original {
+            text: Arc::new(text),
+            map,
+        });
+        let mut originals = self.0.lock().unwrap();
+        if let Ok(real) = std::fs::canonicalize(&path) {
+            originals.insert(real, Arc::clone(&original));
+        }
+        originals.insert(path, original);
+    }
+
+    fn get(&self, path: &Path) -> Option<Arc<Original>> {
+        let originals = self.0.lock().unwrap();
+        originals.get(path).cloned().or_else(|| {
+            let real = std::fs::canonicalize(path).ok()?;
+            originals.get(&real).cloned()
+        })
+    }
+}
+
+/// Reads files like rustc does, and hands the parser their normalized text
+/// (`normalize::normalize`), keeping the text as written in `Originals`.
+struct NormalizingLoader(Originals);
+
+impl FileLoader for NormalizingLoader {
+    fn file_exists(&self, path: &Path) -> bool {
+        RealFileLoader.file_exists(path)
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<String> {
+        let text = RealFileLoader.read_file(path)?;
+        let (normalized, map) = crate::normalize::normalize_mapped(&text);
+        self.0.insert(path.to_path_buf(), text, map);
+        Ok(normalized)
+    }
+
+    fn read_binary_file(&self, path: &Path) -> std::io::Result<Arc<[u8]>> {
+        RealFileLoader.read_binary_file(path)
+    }
+
+    fn current_directory(&self) -> std::io::Result<std::path::PathBuf> {
+        RealFileLoader.current_directory()
+    }
+}
+
 /// ParseSess holds structs necessary for constructing a parser.
 pub(crate) struct ParseSess {
     raw_psess: RawParseSess,
     ignore_path_set: Arc<IgnorePathSet>,
     can_reset_errors: Arc<AtomicBool>,
+    /// Structural formatting (`normalize_input`): the text of each file as it was written.
+    originals: Originals,
 }
 
 /// Emit errors against every files expect ones specified in the `ignore_path_set`.
@@ -122,7 +184,17 @@ impl ParseSess {
             Ok(ignore_path_set) => Arc::new(ignore_path_set),
             Err(e) => return Err(ErrorKind::InvalidGlobPattern(e)),
         };
-        let source_map = Arc::new(SourceMap::new(FilePathMapping::empty()));
+        let originals = Originals::default();
+        let source_map = if config.normalize_input() {
+            Arc::new(SourceMap::with_inputs(SourceMapInputs {
+                file_loader: Box::new(NormalizingLoader(originals.clone())),
+                path_mapping: FilePathMapping::empty(),
+                hash_kind: SourceFileHashAlgorithm::Md5,
+                checksum_hash_kind: None,
+            }))
+        } else {
+            Arc::new(SourceMap::new(FilePathMapping::empty()))
+        };
         let can_reset_errors = Arc::new(AtomicBool::new(false));
 
         let dcx = default_dcx(
@@ -138,7 +210,34 @@ impl ParseSess {
             raw_psess,
             ignore_path_set,
             can_reset_errors,
+            originals,
         })
+    }
+
+    /// Structural formatting (`normalize_input`): records the text of the standard input as it was
+    /// written, before it is normalized.
+    pub(crate) fn set_original_stdin(&self, text: String, map: crate::normalize::TokenMap) {
+        let key = std::path::PathBuf::from("<stdin>");
+        self.originals.insert(key, text, map);
+    }
+
+    /// Structural formatting (`normalize_input`): the text of `span` as it was written, for code
+    /// that rustfmt does not format and copies (decided: kept as written, not as normalized).
+    pub(crate) fn original_text(&self, span: Span) -> Option<String> {
+        if self.originals.0.lock().unwrap().is_empty() {
+            return None;
+        }
+        let file = self.raw_psess.source_map().lookup_source_file(span.lo());
+        let path = match &file.name {
+            rustc_span::FileName::Real(real) => real.local_path()?.to_path_buf(),
+            rustc_span::FileName::Custom(name) if name == "stdin" => "<stdin>".into(),
+            _ => return None,
+        };
+        let original = self.originals.get(&path)?;
+        let lo = (span.lo() - file.start_pos).0 as usize;
+        let hi = (span.hi() - file.start_pos).0 as usize;
+        let (lo, hi) = original.map.original(lo, hi)?;
+        original.text.get(lo..hi).map(str::to_owned)
     }
 
     /// Determine the submodule path for the given module identifier.
@@ -241,6 +340,13 @@ impl ParseSess {
     }
 
     pub(crate) fn get_original_snippet(&self, filename: &FileName) -> Option<Arc<String>> {
+        let key = match filename {
+            FileName::Real(path) => path.clone(),
+            FileName::Stdin => std::path::PathBuf::from("<stdin>"),
+        };
+        if let Some(original) = self.originals.get(&key) {
+            return Some(Arc::clone(&original.text));
+        }
         let rustc_filename = match filename {
             FileName::Real(path) => rustc_span::FileName::Real(
                 self.raw_psess

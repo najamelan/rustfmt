@@ -43,6 +43,11 @@ pub(crate) fn rewrite_all_pairs(
     shape: Shape,
     context: &RewriteContext<'_>,
 ) -> RewriteResult {
+    if context.config.bool_chain_split() {
+        if let Some(chain) = rewrite_bool_chain(expr, shape, context) {
+            return Ok(chain);
+        }
+    }
     expr.flatten(context, shape)
         .unknown_error()
         .and_then(|list| {
@@ -55,6 +60,100 @@ pub(crate) fn rewrite_all_pairs(
                     .or_else(|_| rewrite_pairs_multiline(&list, shape, context))
             }
         })
+}
+
+/// A `&&` or `||` chain this wide or wider on one line goes one operand per line
+/// (`bool_chain_split`).
+const BOOL_CHAIN_MAX: usize = 60;
+
+/// Structural formatting (`bool_chain_split`): a chain of `&&` or of `||` that is not shorter than
+/// `BOOL_CHAIN_MAX` on one line goes one operand per line. The operators stand left of a common
+/// column, where the chain starts, so the operands line up, and the comparisons among them are
+/// aligned on their operator:
+///
+/// ```text
+///    std::mem::discriminant( self ) == std::mem::discriminant( other )
+/// && self.actor_info()              == other.actor_info()
+/// ```
+fn rewrite_bool_chain(
+    expr: &ast::Expr,
+    shape: Shape,
+    context: &RewriteContext<'_>,
+) -> Option<String> {
+    let ast::ExprKind::Binary(op, ..) = &expr.kind else {
+        return None;
+    };
+    if !matches!(op.node, ast::BinOpKind::And | ast::BinOpKind::Or) {
+        return None;
+    }
+    let list = expr.flatten(context, shape)?;
+    let sep = *list.separators.first()?;
+    if list.let_chain_count() > 0 || list.separators.iter().any(|s| *s != sep) {
+        return None;
+    }
+    if let Some(line) = rewrite_pairs_one_line(&list, shape, context) {
+        if is_single_line(&line) && line.chars().count() < BOOL_CHAIN_MAX {
+            return Some(line);
+        }
+    }
+    let pad = sep.len() + 1;
+    let operand_shape = shape.offset_left_opt(pad)?;
+    // A comparison as its sides, to align them: (left, operator, right).
+    let compare = |e: &ast::Expr| -> Option<(String, &'static str, String)> {
+        let ast::ExprKind::Binary(op, l, r) = &e.kind else {
+            return None;
+        };
+        if !matches!(
+            op.node,
+            ast::BinOpKind::Eq
+                | ast::BinOpKind::Ne
+                | ast::BinOpKind::Lt
+                | ast::BinOpKind::Le
+                | ast::BinOpKind::Gt
+                | ast::BinOpKind::Ge
+        ) {
+            return None;
+        }
+        let l = l.rewrite(context, operand_shape)?;
+        let r = r.rewrite(context, operand_shape)?;
+        (is_single_line(&l) && is_single_line(&r)).then(|| (l, op.node.as_str(), r))
+    };
+    let compared: Vec<_> = list.list.iter().map(|(e, _)| compare(e)).collect();
+    let lefts = compared.iter().flatten().map(|(l, ..)| l.chars().count());
+    let (min, max) = lefts.fold((usize::MAX, 0), |(lo, hi), w| (lo.min(w), hi.max(w)));
+    let compared_ops = compared.iter().flatten().map(|(_, op, _)| op.len());
+    let ops = compared_ops.max().unwrap_or(0);
+    let count = compared.iter().flatten().count();
+    let cost = crate::align_cost::Cost::of([min, max]);
+    let align = count >= 2 && crate::align_cost::COMPARISONS.accepts(cost);
+    let mut operands = Vec::with_capacity(list.list.len());
+    for ((e, _), cmp) in list.list.iter().zip(&compared) {
+        operands.push(match cmp {
+            Some((l, op, r)) if align => {
+                let lpad = " ".repeat(max - l.chars().count());
+                let opad = " ".repeat(ops - op.len());
+                format!("{l}{lpad} {op}{opad} {r}")
+            }
+            _ => e.rewrite(context, operand_shape)?,
+        });
+    }
+    // A leading `!`, `&` or `*` stands in a column of its own, so the operands line up:
+    // `   !value.is_empty()` / `&&  value.bytes()…`.
+    let unary = |o: &str| o.starts_with(['!', '&', '*']);
+    if operands.iter().any(|o| unary(o)) {
+        for o in &mut operands {
+            if !unary(o) {
+                o.insert(0, ' ');
+            }
+        }
+    }
+    let indent = crate::shape::Indent::new(shape.indent.block_indent, shape.offset);
+    let indent = indent.to_string_with_newline(context.config);
+    let mut result = format!("{}{}", " ".repeat(pad), operands[0]);
+    for operand in &operands[1..] {
+        result.push_str(&format!("{indent}{sep} {operand}"));
+    }
+    Some(result)
 }
 
 // This may return a multi-line result since we allow the last expression to go

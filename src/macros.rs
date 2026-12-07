@@ -128,11 +128,13 @@ fn return_macro_parse_failure_fallback(
 ) -> RewriteResult {
     // Mark this as a failure however we format it
     context.macro_rewrite_failure.replace(true);
+    // Structural formatting (`normalize_input`): kept as it was written, not as normalized.
+    let original = context.psess.original_text(span);
+    let snippet_text = original.as_deref().unwrap_or_else(|| context.snippet(span));
 
     // Heuristically determine whether the last line of the macro uses "Block" style
     // rather than using "Visual" style, or another indentation style.
-    let is_like_block_indent_style = context
-        .snippet(span)
+    let is_like_block_indent_style = snippet_text
         .lines()
         .last()
         .map(|closing_line| {
@@ -143,7 +145,7 @@ fn return_macro_parse_failure_fallback(
         })
         .unwrap_or(false);
     if is_like_block_indent_style {
-        return trim_left_preserve_layout(context.snippet(span), indent, context.config)
+        return trim_left_preserve_layout(snippet_text, indent, context.config)
             .macro_error(MacroErrorKind::Unknown, span);
     }
 
@@ -153,7 +155,7 @@ fn return_macro_parse_failure_fallback(
     ));
 
     // Return the snippet unmodified if the macro is not block-like
-    let mut snippet = context.snippet(span).to_owned();
+    let mut snippet = snippet_text.to_owned();
     if position == MacroPosition::Item {
         snippet.push(';');
     }
@@ -445,7 +447,10 @@ pub(crate) fn rewrite_macro_def(
     vis: &ast::Visibility,
     span: Span,
 ) -> RewriteResult {
-    let snippet = Ok(remove_trailing_white_spaces(context.snippet(span)));
+    // Structural formatting (`normalize_input`): kept as it was written, not as normalized.
+    let original = context.psess.original_text(span);
+    let as_written = original.as_deref().unwrap_or_else(|| context.snippet(span));
+    let snippet = Ok(remove_trailing_white_spaces(as_written));
     if snippet.as_ref().map_or(true, |s| s.ends_with(';')) {
         return snippet;
     }
@@ -1776,6 +1781,7 @@ fn rewrite_cfg_select_arm(
                     false,
                     arm.arrow.span.until(arm.expr.span()),
                     last_arm.is_some_and(|la| la == arm),
+                    None,
                 )
             }
         }

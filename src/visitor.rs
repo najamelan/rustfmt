@@ -7,6 +7,7 @@ use rustc_span::{BytePos, Ident, Pos, Span, symbol};
 use tracing::debug;
 
 use crate::attr::*;
+use crate::blank_lines::BlankNode;
 use crate::comment::{
     CodeCharKind, CommentCodeSlices, contains_comment, recover_comment_removed, rewrite_comment,
 };
@@ -71,6 +72,49 @@ impl SnippetProvider {
     }
 }
 
+/// What `separate_attr_groups` did with the attributes of an item.
+/// Puts a blank line before and after each crate attribute that takes several lines.
+fn space_multi_line_inner_attrs(rw: &str) -> String {
+    // Each attribute with what follows it up to the next one.
+    let mut chunks: Vec<Vec<&str>> = Vec::new();
+    for line in rw.split('\n') {
+        let t = line.trim_start();
+        let starts = t.starts_with("#![") || t.starts_with("//!") || t.starts_with("/*!");
+        match chunks.last_mut() {
+            Some(chunk) if !starts => chunk.push(line),
+            _ => chunks.push(vec![line]),
+        }
+    }
+    let mut out = String::with_capacity(rw.len() + 8);
+    for (k, chunk) in chunks.iter().enumerate() {
+        // An attribute (not a doc comment) with more than one line of code.
+        let multi = |c: &Vec<&str>| {
+            c[0].trim_start().starts_with("#![")
+                && c.iter()
+                    .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
+                    .count()
+                    > 1
+        };
+        if k > 0 {
+            out.push('\n');
+            if multi(chunk) || multi(&chunks[k - 1]) {
+                out.push('\n');
+            }
+        }
+        out.push_str(&chunk.join("\n"));
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrSeparation {
+    Unchanged,
+    /// The attributes end at the given position, followed by `//`.
+    Separated(BytePos),
+    /// The attribute stays on the item's line.
+    Inline,
+}
+
 pub(crate) struct FmtVisitor<'a> {
     parent_context: Option<&'a RewriteContext<'a>>,
     pub(crate) psess: &'a ParseSess,
@@ -90,6 +134,22 @@ pub(crate) struct FmtVisitor<'a> {
     pub(crate) report: FormatReport,
     pub(crate) skip_context: SkipContext,
     pub(crate) is_macro_def: bool,
+    // Structural formatting (fork only), `structural_blank_lines`: the previous node at this level,
+    // and the blank lines for the gap before the node being visited.
+    pub(crate) blank_prev: Option<BlankNode>,
+    pub(crate) blank_bounds: Option<(usize, usize)>,
+    /// Structural formatting: the node whose gap is being formatted (`structural_blank_lines`).
+    pub(crate) blank_next: Option<crate::blank_lines::BlankNode>,
+    pub(crate) blank_in_stmt: bool,
+    /// Structural formatting: the attributes just written share their line with the item, as
+    /// written.
+    pub(crate) attrs_inline: bool,
+    /// Structural formatting: items whose single attribute stays on their line because a
+    /// neighbouring item has the same attribute (`true`), or goes on its own line (`false`), by
+    /// start.
+    pub(crate) inline_attr_items: std::collections::HashMap<BytePos, bool>,
+    /// Impls that go on one line (`one_line_type_impls`), with the hash of their key.
+    pub(crate) one_line_impls: std::collections::HashMap<BytePos, u64>,
 }
 
 impl<'a> Drop for FmtVisitor<'a> {
@@ -116,6 +176,31 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     fn visit_stmt(&mut self, stmt: &Stmt<'_>, include_empty_semi: bool) {
+        if stmt.is_empty() {
+            return self.visit_stmt_inner(stmt, include_empty_semi);
+        }
+        let node = self.blank_node_for_stmt(stmt);
+        self.begin_blank_node(node);
+        // A block that ends its block has nothing after it to set it apart from: one blank line
+        // before it, unless what comes before needs 2 (decided, `PubSub` `send_service`).
+        if node == BlankNode::BlockStmt && stmt.is_last() && self.blank_bounds.is_some() {
+            use BlankNode::*;
+            let needs_two = matches!(
+                self.blank_prev,
+                Some(BlockStmt | BlockItem | MajorItem | SmallItem | OneLineCode | Use(_))
+            );
+            if !needs_two && self.blank_prev != Some(Start) {
+                self.blank_bounds = Some((1, 1));
+            }
+        }
+        // An item statement takes its blank lines from the statement rules.
+        self.blank_in_stmt = matches!(stmt.as_ast_node().kind, ast::StmtKind::Item(..));
+        self.visit_stmt_inner(stmt, include_empty_semi);
+        self.blank_in_stmt = false;
+        self.end_blank_node(node);
+    }
+
+    fn visit_stmt_inner(&mut self, stmt: &Stmt<'_>, include_empty_semi: bool) {
         debug!("visit_stmt: {}", self.psess.span_to_debug_info(stmt.span()));
 
         // Preserve original source snippet if the statement isn't in the selected file lines.
@@ -198,6 +283,12 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         b: &ast::Block,
         inner_attrs: Option<&[ast::Attribute]>,
     ) {
+        // Structural formatting: the blank lines are set by `structural_blank_lines`, which does
+        // not see inner attributes: blank lines before them are trimmed here, as in stock.
+        let has_inner = inner_attrs.is_some_and(|attrs| !inner_attributes(attrs).is_empty());
+        if self.config.structural_blank_lines() && !has_inner {
+            return;
+        }
         if let Some(first_stmt) = b.stmts.first() {
             let hi = inner_attrs
                 .and_then(|attrs| inner_attributes(attrs).first().map(|attr| attr.span.lo()))
@@ -234,10 +325,15 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         self.block_indent = self.block_indent.block_indent(self.config);
         self.push_str("{");
         self.trim_spaces_after_opening_brace(b, inner_attrs);
+        self.blank_prev = Some(BlankNode::Start);
+        self.blank_bounds = None;
 
         // Format inner attributes if available.
         if let Some(attrs) = inner_attrs {
             self.visit_attrs(attrs, ast::AttrStyle::Inner);
+            if attrs.iter().any(|a| a.style == ast::AttrStyle::Inner) {
+                self.blank_prev = Some(BlankNode::InnerAttrs);
+            }
         }
 
         self.walk_block_stmts(b);
@@ -418,7 +514,22 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         if let Some((fn_str, fn_brace_style)) = rewrite {
             self.format_missing_with_indent(source!(self, s).lo());
 
+            let like = self.config.one_line_like_fns()
+                && crate::items::ONE_LINE_IMPLS.with(|set| set.borrow().contains(&s.lo()));
+            if let Some(rw) = like
+                .then(|| self.single_line_like_fn(&fn_str, block, inner_attrs))
+                .flatten()
+            {
+                self.push_str(&rw);
+                self.last_pos = s.hi();
+                return;
+            }
             if let Some(rw) = self.single_line_fn(&fn_str, block, inner_attrs) {
+                self.push_str(&rw);
+                self.last_pos = s.hi();
+                return;
+            }
+            if let Some(rw) = self.async_body_fn(&fn_str, block, inner_attrs) {
                 self.push_str(&rw);
                 self.last_pos = s.hi();
                 return;
@@ -441,6 +552,16 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     pub(crate) fn visit_item(&mut self, item: &ast::Item) {
+        if std::mem::take(&mut self.blank_in_stmt) {
+            return self.visit_item_inner(item);
+        }
+        let node = self.blank_node_for_item(item);
+        self.begin_blank_node(node);
+        self.visit_item_inner(item);
+        self.end_blank_node(node);
+    }
+
+    pub(crate) fn visit_item_inner(&mut self, item: &ast::Item) {
         skip_out_of_file_lines_range_visitor!(self, item.span);
 
         // This is where we bail out if there is a skip attribute. This is only
@@ -656,6 +777,22 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     fn visit_assoc_item(&mut self, ai: &ast::AssocItem, visitor_kind: ItemVisitorKind) {
+        let node = self.blank_node_for_assoc_item(ai, visitor_kind);
+        self.begin_blank_node(node);
+        self.visit_assoc_item_inner(ai, visitor_kind);
+        self.end_blank_node(node);
+    }
+
+    /// Formats an associated item alone, to see how many lines it takes (`blank_lines`).
+    pub(crate) fn visit_assoc_item_for_blank_lines(
+        &mut self,
+        ai: &ast::AssocItem,
+        visitor_kind: ItemVisitorKind,
+    ) {
+        self.visit_assoc_item_inner(ai, visitor_kind);
+    }
+
+    fn visit_assoc_item_inner(&mut self, ai: &ast::AssocItem, visitor_kind: ItemVisitorKind) {
         use ItemVisitorKind::*;
         let assoc_ctxt = match visitor_kind {
             AssocTraitItem => visit::AssocCtxt::Trait,
@@ -855,6 +992,13 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             macro_rewrite_failure: false,
             report,
             skip_context,
+            blank_prev: None,
+            blank_bounds: None,
+            blank_next: None,
+            blank_in_stmt: false,
+            attrs_inline: false,
+            inline_attr_items: Default::default(),
+            one_line_impls: Default::default(),
         }
     }
 
@@ -912,10 +1056,122 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             return false;
         }
 
-        let rewrite = attrs.rewrite(&self.get_context(), self.shape());
+        let mut span = span;
+        let mut separation = AttrSeparation::Unchanged;
+        let mut rewrite = attrs.rewrite(&self.get_context(), self.shape());
+        // Structural formatting: a crate attribute on several lines, `#![ warn( … ) ]`, has a blank
+        // line before and after it, like a block.
+        if style == ast::AttrStyle::Inner && self.config.structural_blank_lines() {
+            if let Some(ref mut rw) = rewrite {
+                *rw = space_multi_line_inner_attrs(rw);
+            }
+        }
+        if style == ast::AttrStyle::Outer && self.config.attribute_separator_lines() {
+            if let Some(ref mut rw) = rewrite {
+                separation = self.separate_attr_groups(span, rw);
+                if let AttrSeparation::Separated(hi) = separation {
+                    span = span.with_hi(hi);
+                }
+            }
+        }
+        // Structural formatting: `#[ async_fn ] fn handle(…)` on one line.
+        let inline = separation == AttrSeparation::Inline
+            || separation == AttrSeparation::Unchanged
+                && self.config.one_line_attributes()
+                && style == ast::AttrStyle::Outer
+                && rewrite.as_ref().map_or(false, |r| !r.contains('\n'));
         self.push_rewrite(span, rewrite);
+        self.attrs_inline = inline;
 
         false
+    }
+
+    /// Structural formatting (`attribute_separator_lines`): an empty `//` line after the doc
+    /// comments and after the attributes of an item. Empty `//` lines elsewhere in the group are
+    /// removed, and an empty `///` line that ends a doc comment becomes the `//`. A line comment
+    /// after the last attribute stays on its line.
+    ///
+    /// With `one_line_attributes`, a single attribute written on the item's line stays there,
+    /// without a `//` after it: `#[ async_fn ] fn handle(…)`.
+    fn separate_attr_groups(&self, span: Span, rw: &mut String) -> AttrSeparation {
+        let source = self.snippet_provider.entire_snippet();
+        let start = self.snippet_provider.start_pos();
+        let rest = &source[(span.hi() - start).to_usize()..];
+        let Some((line_rest, after)) = rest.split_once('\n') else {
+            return AttrSeparation::Unchanged;
+        };
+        let trailing = line_rest.trim();
+        let item_on_line = !(trailing.is_empty() || trailing.starts_with("//"));
+        if rw.trim_end().ends_with("*/") {
+            return AttrSeparation::Unchanged;
+        }
+        // A comment between the attributes and the item: leave it as written.
+        let next_text = after.trim_start();
+        if !item_on_line
+            && ((next_text.starts_with("//")
+                && !next_text.starts_with("///")
+                && !next_text.starts_with("//\n"))
+                || next_text.starts_with("/*"))
+        {
+            return AttrSeparation::Unchanged;
+        }
+        let indent = self.block_indent.to_string(self.config);
+        let is_doc = |l: &str| l.trim_start().starts_with("///");
+        let mut lines: Vec<&str> = rw.lines().filter(|l| l.trim() != "//").collect();
+        // An empty `///` line that ends a doc comment was meant as the separator.
+        let mut i = 0;
+        while i < lines.len() {
+            let ends_doc = lines.get(i + 1).map_or(true, |next| !is_doc(next));
+            if lines[i].trim() == "///" && ends_doc && i > 0 && is_doc(lines[i - 1]) {
+                lines.remove(i);
+                i = i.saturating_sub(1);
+            } else {
+                i += 1;
+            }
+        }
+        let attr_lines = lines.iter().filter(|l| !is_doc(l)).count();
+        // Structural formatting: a single attribute is put on the item's line, wherever it was
+        // written;
+        // `align::layout_inline_attrs` moves it back unless it aligns with similar lines.
+        let inline = self.config.one_line_attributes()
+            && attr_lines == 1
+            && lines.last().map_or(false, |l| !is_doc(l));
+        let mut out = String::with_capacity(rw.len() + 16);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+            if is_doc(line) && lines.get(i + 1).map_or(false, |next| !is_doc(next)) {
+                out.push('\n');
+                out.push_str(&indent);
+                out.push_str("//");
+            }
+        }
+        if inline {
+            *rw = out;
+            return AttrSeparation::Inline;
+        }
+        if !trailing.is_empty() && !item_on_line {
+            out.push(' ');
+            out.push_str(trailing);
+        }
+        out.push('\n');
+        out.push_str(&indent);
+        out.push_str("//");
+        *rw = out;
+        if item_on_line {
+            // The item moves to the next line.
+            return AttrSeparation::Separated(span.hi());
+        }
+        // Take over the trailing comment and an empty `//` line that already follows.
+        let (next_line, _) = after.split_once('\n').unwrap_or((after, ""));
+        let hi = if next_line.trim() == "//" {
+            line_rest.len() + 1 + next_line.trim_end().len()
+        } else {
+            line_rest.trim_end().len()
+        };
+        AttrSeparation::Separated(span.hi() + BytePos::from_usize(hi))
     }
 
     fn is_unknown_rustfmt_attr(&self, segments: &[ast::PathSegment]) -> bool {
@@ -1017,6 +1273,11 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 self.last_pos = mod_lo;
                 self.block_indent = self.block_indent.block_indent(self.config);
                 self.visit_attrs(attrs, ast::AttrStyle::Inner);
+                self.blank_prev = Some(BlankNode::Start);
+                if attrs.iter().any(|a| a.style == ast::AttrStyle::Inner) {
+                    self.blank_prev = Some(BlankNode::InnerAttrs);
+                }
+                self.blank_bounds = None;
                 self.walk_mod_items(items);
                 let missing_span = self.next_span(inner_span.hi() - BytePos(1));
                 self.close_block(missing_span, false);
@@ -1081,6 +1342,8 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             report: self.report.clone(),
             skip_context: self.skip_context.clone(),
             skipped_range: self.skipped_range.clone(),
+            tight_delimited_args: Default::default(),
+            tight_lists: Default::default(),
         }
     }
 

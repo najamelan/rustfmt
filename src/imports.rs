@@ -41,6 +41,20 @@ fn module_prefix(path: &[UseSegment]) -> &[UseSegment] {
 }
 
 impl<'a> FmtVisitor<'a> {
+    /// The formatted `use` item, as `format_import` writes it.
+    pub(crate) fn rewrite_import(&self, item: &ast::Item, tree: &ast::UseTree) -> Option<String> {
+        UseTree::from_ast(
+            &self.get_context(),
+            tree,
+            None,
+            Some(item.vis.clone()),
+            Some(item.span.lo()),
+            Some(item.attrs.clone()),
+        )
+        .rewrite_top_level(&self.get_context(), self.shape())
+        .ok()
+    }
+
     pub(crate) fn format_import(&mut self, item: &ast::Item, tree: &ast::UseTree) {
         let span = item.span();
         let shape = self.shape();
@@ -79,6 +93,69 @@ impl<'a> FmtVisitor<'a> {
             }
         }
     }
+}
+
+/// Structural formatting (`attribute_separator_lines`, `one_line_attributes`): the attributes of a
+/// `use` follow the same rules as those of other items. `None` when neither option is on, or when a
+/// comment between the attributes and the `use` asks for the stock layout.
+fn structural_use_attrs(
+    context: &RewriteContext<'_>,
+    attrs: &[ast::Attribute],
+    use_str: &str,
+    gap: Span,
+    shape: Shape,
+) -> Option<RewriteResult> {
+    let separate = context.config.attribute_separator_lines();
+    let one_line = context.config.one_line_attributes();
+    let gap_str = context.snippet(gap);
+    if !(separate || one_line) || !(gap_str.trim().is_empty() || gap_str.trim() == "//") {
+        return None;
+    }
+    let newline = shape.indent.to_string_with_newline(context.config);
+    let (docs, others): (Vec<_>, Vec<_>) = attrs.iter().cloned().partition(|a| a.is_doc_comment());
+    let mut result = String::new();
+    if !docs.is_empty() {
+        let docs_str = match docs.rewrite_result(context, shape) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        // An empty `///` line that ends a doc comment was meant as the separator.
+        let mut docs_str = docs_str.trim_end();
+        while separate
+            && docs_str.ends_with("///")
+            && docs_str[..docs_str.len() - 3]
+                .trim_end_matches([' ', '\t'])
+                .ends_with('\n')
+        {
+            docs_str = docs_str[..docs_str.len() - 3].trim_end();
+        }
+        result.push_str(docs_str);
+        if separate {
+            result.push_str(&newline);
+            result.push_str("//");
+        }
+    }
+    if !others.is_empty() {
+        let others_str = match others.rewrite_result(context, shape) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        if !result.is_empty() {
+            result.push_str(&newline);
+        }
+        result.push_str(&others_str);
+        // On the line of the `use`; `align::layout_inline_attrs` moves it back unless it aligns
+        // with similar lines.
+        let inline = one_line && others.len() == 1 && !others_str.contains('\n');
+        if inline {
+            return Some(Ok(format!("{result} {use_str}")));
+        }
+        if separate {
+            result.push_str(&newline);
+            result.push_str("//");
+        }
+    }
+    Some(Ok(format!("{result}{newline}{use_str}")))
 }
 
 // Ordering of imports
@@ -344,21 +421,28 @@ impl UseTree {
         let vis = self.visibility.as_ref().map_or(Cow::from(""), |vis| {
             crate::utils::format_visibility(context, vis)
         });
-        let use_str = self
-            .rewrite_result(context, shape.offset_left(vis.len(), self.span())?)
-            .map(|s| {
-                if s.is_empty() {
-                    s
-                } else {
-                    format!("{}use {};", vis, s)
-                }
-            })?;
+        let use_str = match crate::use_block::rewrite_use(context, self, &vis, shape) {
+            Some(s) => s,
+            None => self
+                .rewrite_result(context, shape.offset_left(vis.len(), self.span())?)
+                .map(|s| {
+                    if s.is_empty() {
+                        s
+                    } else {
+                        format!("{}use {};", vis, s)
+                    }
+                })?,
+        };
         match self.attrs {
             Some(ref attrs) if !attrs.is_empty() => {
                 let attr_str = attrs.rewrite_result(context, shape)?;
                 let lo = attrs.last().unknown_error()?.span.hi();
                 let hi = self.span.lo();
                 let span = mk_sp(lo, hi);
+
+                if let Some(rw) = structural_use_attrs(context, attrs, &use_str, span, shape) {
+                    return rw;
+                }
 
                 let allow_extend = if attrs.len() == 1 {
                     let line_len = attr_str.len() + 1 + use_str.len();
@@ -1039,8 +1123,12 @@ fn rewrite_nested_use_tree(
         })
     });
 
+    // Structural formatting: `{ a, b }`.
+    let spaced = context.config.spaces_within_delimiters();
     let remaining_width = if has_nested_list {
         0
+    } else if spaced {
+        shape.width.saturating_sub(4)
     } else {
         shape.width.saturating_sub(2)
     };
@@ -1079,6 +1167,8 @@ fn rewrite_nested_use_tree(
             list_str,
             shape.indent.to_string(context.config)
         )
+    } else if spaced && !list_str.is_empty() {
+        format!("{{ {list_str} }}")
     } else {
         format!("{{{list_str}}}")
     };

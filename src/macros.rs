@@ -1776,6 +1776,7 @@ fn rewrite_cfg_select_arm(
                     false,
                     arm.arrow.span.until(arm.expr.span()),
                     last_arm.is_some_and(|la| la == arm),
+                    None,
                 )
             }
         }

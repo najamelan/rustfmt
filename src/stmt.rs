@@ -48,6 +48,11 @@ impl<'a> Stmt<'a> {
         }
     }
 
+    /// Whether it is the last statement of its block.
+    pub(crate) fn is_last(&self) -> bool {
+        self.is_last
+    }
+
     pub(crate) fn from_ast_node(inner: &'a ast::Stmt, is_last: bool) -> Self {
         Stmt { inner, is_last }
     }

@@ -128,7 +128,13 @@ fn format_derive(
     let one_line_shape = shape
         .offset_left_opt("[derive()]".len() + prefix.len())?
         .sub_width_opt("()]".len())?;
-    let one_line_budget = one_line_shape.width;
+    // Structural formatting: `#[ derive( Debug, Clone ) ]`. 4 = the inner spaces.
+    let spaced = context.config.spaces_within_delimiters();
+    let one_line_budget = if spaced {
+        one_line_shape.width.saturating_sub(4)
+    } else {
+        one_line_shape.width
+    };
 
     let tactic = definitive_tactic(
         &all_items,
@@ -160,7 +166,10 @@ fn format_derive(
     // Format the final result.
     let mut result = String::with_capacity(128);
     result.push_str(prefix);
-    result.push_str("[derive(");
+    result.push_str(if spaced { "[ derive(" } else { "[derive(" });
+    if spaced && !nested {
+        result.push(' ');
+    }
     if nested {
         let nested_indent = argument_shape.indent.to_string_with_newline(context.config);
         result.push_str(&nested_indent);
@@ -175,7 +184,10 @@ fn format_derive(
     } else {
         result.push_str(&item_str);
     }
-    result.push_str(")]");
+    if spaced && !nested {
+        result.push(' ');
+    }
+    result.push_str(if spaced { ") ]" } else { ")]" });
 
     Some(result)
 }
@@ -338,8 +350,15 @@ impl Rewrite for ast::Attribute {
                 .unwrap_or(false);
             let prefix = attr_prefix(self);
 
-            if should_skip || contains_comment(snippet) {
+            if should_skip {
                 return Ok(snippet.to_owned());
+            }
+            if contains_comment(snippet) {
+                let respaced = context.config.spaces_within_delimiters()
+                    && !snippet.contains('\n')
+                    && !snippet.contains("//");
+                let respaced = respaced.then(|| respace_commented_attr(snippet, prefix));
+                return Ok(respaced.flatten().unwrap_or_else(|| snippet.to_owned()));
             }
 
             if let Some(ref meta) = self.meta() {
@@ -363,9 +382,33 @@ impl Rewrite for ast::Attribute {
                     }
                 }
 
+                // Structural formatting: `#[ derive( Debug ) ]`, `#[ test ]`.
+                // A bare attribute of at most 3 characters stays tight: `#[foo]`, `#[ test ]`.
+                let spaced = context.config.spaces_within_delimiters()
+                    && match meta.kind {
+                        ast::MetaItemKind::Word => context
+                            .snippet_provider
+                            .span_to_snippet(meta.span)
+                            .map_or(true, |s| s.chars().count() > 3),
+                        _ => true,
+                    };
+                let pad = if spaced { 1 } else { 0 };
                 // 1 = `[`
-                let shape = shape.offset_left(prefix.len() + 1, self.span)?;
-                Ok(meta.rewrite_result(context, shape).map_or_else(
+                let shape = shape
+                    .offset_left(prefix.len() + 1 + pad, self.span)?
+                    .sub_width(pad, self.span)?;
+                // A list split over several lines closes tight: `#![ warn\n(\n…\n)]`.
+                let tight_close = context.config.call_args_vertical();
+                let meta_rw = meta.rewrite_result(context, shape).map(|rw| {
+                    if spaced && tight_close && rw.contains('\n') {
+                        format!(" {rw}")
+                    } else if spaced {
+                        format!(" {rw} ")
+                    } else {
+                        rw
+                    }
+                });
+                Ok(meta_rw.map_or_else(
                     |_| snippet.to_owned(),
                     |rw| match &self.kind {
                         ast::AttrKind::Normal(normal_attr) => match normal_attr.item.unsafety {
@@ -377,11 +420,92 @@ impl Rewrite for ast::Attribute {
                         _ => format!("{}[{}]", prefix, rw),
                     },
                 ))
+            } else if let Some(rw) = rewrite_key_value_attr(self, context, shape, prefix) {
+                Ok(rw)
             } else {
                 Ok(snippet.to_owned())
             }
         }
     }
+}
+
+/// Structural formatting: an attribute on one line with a block comment inside is not rewritten,
+/// but its spacing is made like that of the others, so it can be aligned with them: the runs of
+/// spaces outside comments and strings become one space, `#![ deny( /*missing_docs,*/ unsafe_code )
+/// ]`.
+fn respace_commented_attr(snippet: &str, prefix: &str) -> Option<String> {
+    let inner = snippet.strip_prefix(prefix)?.trim().strip_prefix('[')?;
+    let inner = inner.strip_suffix(']')?.trim();
+    let name_len = inner
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(inner.len());
+    let (name, rest) = inner.split_at(name_len);
+    let rest = rest.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(format!("{prefix}[ {name} ]"));
+    }
+    let args = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let mut out = String::with_capacity(args.len());
+    let (mut in_str, mut in_comment, mut space) = (false, false, false);
+    let mut chars = args.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if !in_str && !in_comment && c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        // A comment has one space on both sides, whatever the source: `/*a,*/ b`.
+        let opens = !in_str && !in_comment && c == '/' && chars.peek() == Some(&'*');
+        if space || (opens && !out.is_empty()) {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+        match c {
+            '"' if !in_comment && !out[..out.len() - 1].ends_with('\\') => in_str = !in_str,
+            '/' if opens => {
+                in_comment = true;
+                out.push(chars.next()?);
+            }
+            '*' if in_comment && chars.peek() == Some(&'/') => {
+                in_comment = false;
+                out.push(chars.next()?);
+                space = true;
+            }
+            _ => {}
+        }
+    }
+    Some(format!("{prefix}[ {name}( {out} ) ]"))
+}
+
+/// Structural formatting: a `key = value` attribute whose value is not a literal, so it is no meta
+/// item, is formatted like the others instead of kept as written:
+/// `#![doc=include_str!("../README.md")]` becomes `#![ doc = include_str!("../README.md") ]`.
+fn rewrite_key_value_attr(
+    attr: &ast::Attribute,
+    context: &RewriteContext<'_>,
+    shape: Shape,
+    prefix: &str,
+) -> Option<String> {
+    if !context.config.spaces_within_delimiters() {
+        return None;
+    }
+    let ast::AttrKind::Normal(normal) = &attr.kind else {
+        return None;
+    };
+    let item = &normal.item;
+    let ast::AttrArgs::Eq { expr, .. } = &item.args else {
+        return None;
+    };
+    if !matches!(item.unsafety, ast::Safety::Default) {
+        return None;
+    }
+    let head = format!("{prefix}[ {} = ", context.snippet(item.path.span));
+    let value_shape = shape.offset_left_opt(head.len())?.sub_width_opt(2)?;
+    let value = expr.rewrite(context, value_shape)?;
+    (!value.contains('\n')).then(|| format!("{head}{value} ]"))
 }
 
 impl Rewrite for [ast::Attribute] {
@@ -552,4 +676,27 @@ pub(crate) trait MetaVisitor<'ast> {
     }
 
     fn visit_meta_item_lit(&mut self, _lit: &'ast ast::MetaItemLit) {}
+}
+
+/// Structural formatting (`attribute_separator_lines`): an empty `//` line after the attributes of
+/// a statement, which always stand on their own line. `gap` is the source between the attributes
+/// and the statement; an empty `//` line already there is kept as a comment.
+pub(crate) fn attrs_with_separator(
+    context: &RewriteContext<'_>,
+    attrs_str: String,
+    gap: Span,
+    shape: Shape,
+) -> String {
+    if !context.config.attribute_separator_lines() || attrs_str.is_empty() {
+        return attrs_str;
+    }
+    let gap_str = context.snippet(gap);
+    if gap_str.trim().is_empty() {
+        format!(
+            "{attrs_str}{}//",
+            shape.indent.to_string_with_newline(context.config)
+        )
+    } else {
+        attrs_str
+    }
 }

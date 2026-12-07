@@ -210,6 +210,9 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         is_macro_def: bool,
     ) -> Result<(), ErrorKind> {
         let snippet_provider = self.psess.snippet_provider(module.span);
+        // Positions are only meaningful within one parse session.
+        crate::items::ONE_LINE_IMPLS.with(|s| s.borrow_mut().clear());
+        crate::blank_lines::BODY_LINES.with(|s| s.borrow_mut().clear());
         let mut visitor = FmtVisitor::from_psess(
             &self.psess,
             self.config,
@@ -239,6 +242,8 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
         {
             source_file::append_newline(&mut visitor.buffer);
         }
+
+        crate::align::align_anchors(&mut visitor.buffer, self.config);
 
         format_lines(
             &mut visitor.buffer,

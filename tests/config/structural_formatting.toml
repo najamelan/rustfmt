@@ -1,0 +1,46 @@
+# Config-only approximation of STYLE.md, using options rustfmt already has.
+# Anything not reachable with options is left for patches in the fork.
+unstable_features            = true
+edition                      = "2021"
+skip_children                = true      # format each file on its own, never follow `mod x;`
+
+hard_tabs                    = true      # §1
+max_width                    = 120       # §8
+tab_spaces                   = 3         # a tab counts as 3 columns (user setting)
+brace_style                  = "AlwaysNextLine"   # §2
+control_brace_style          = "AlwaysNextLine"   # §2, also puts `else` on its own line
+match_block_trailing_comma   = false     # §2: no comma after a block arm (corpus 166 vs 6)
+blank_lines_upper_bound      = 3         # §4
+struct_field_align_threshold = 0         # §5, `anchor_alignment` aligns fields
+reorder_imports              = false     # §9: sorting rules differ, decided later
+reorder_modules              = false
+
+# Structural formatting patches (this fork)
+spaces_within_delimiters     = true      # §3
+structural_blank_lines       = true      # §4
+one_line_simple_blocks       = true      # §2
+block_expr_brace_next_line   = true      # §2
+one_line_attributes          = true      # §6
+attribute_separator_lines    = true      # §6
+anchor_alignment             = true      # §5
+struct_lit_brace_next_line   = true      # §3
+struct_lit_width             = 120       # §3, one line when written so and it fits
+fn_call_width                = 120       # §2, calls are split by `call_args_vertical`, not by width alone
+attr_fn_like_width           = 120       # §6, like fn_call_width
+where_aligned_block          = true      # §7
+chain_after_closing_brace    = true      # §2
+one_line_struct_def          = false     # §2: decided, definitions always on several lines
+one_line_type_impls          = true      # §3
+one_line_like_structs        = true      # §3: decided, alignment wins over splitting
+one_line_like_fns            = true      # §2: decided, alignment wins over splitting
+bool_chain_split             = true      # §5: decided, one condition per line from 60 characters
+fn_async_body_same_line      = true      # §2: decided, boilerplate pinning on the signature line
+match_arm_commas_aligned     = true      # §5: decided, like the commas after struct fields
+fn_return_next_line          = true      # §7
+use_aligned_block            = true      # §9
+call_args_vertical           = true      # §2
+or_patterns_vertical         = true      # §2
+match_arm_multi_line_block   = true      # §1
+chain_blank_after_root       = true      # §4
+rhs_next_line_blank          = true      # §8
+chain_width                  = 120       # §2, a chain splits only when the line does not fit

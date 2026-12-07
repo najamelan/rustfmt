@@ -221,6 +221,7 @@ fn rewrite_match_arms(
         .take(arm_len.saturating_sub(1))
         .chain(repeat(true));
     let beginning_verts = collect_beginning_verts(context, arms);
+    let aligned = aligned_arm_runs(context, arms, &beginning_verts, arm_shape);
     let items = itemize_list(
         context.snippet_provider,
         arms.iter()
@@ -231,18 +232,168 @@ fn rewrite_match_arms(
         "|",
         |arm| arm.span().lo(),
         |arm| arm.span().hi(),
-        |arm| arm.rewrite_result(context, arm_shape),
+        |arm| match aligned.get(&arm.arm.span.lo()) {
+            Some(s) => Ok(s.clone()),
+            None => arm.rewrite_result(context, arm_shape),
+        },
         open_brace_pos,
         span.hi(),
         false,
     );
-    let arms_vec: Vec<_> = items.collect();
+    let mut arms_vec: Vec<_> = items.collect();
+    // Structural formatting: one blank line before and after an arm with a block body, or any
+    // other arm on several lines, like a vertical or-pattern. The formatted arm decides: a long
+    // expression body is put in a block.
+    if context.config.structural_blank_lines() {
+        let block_arm: Vec<bool> = arms_vec
+            .iter()
+            .map(|item| item.item.as_ref().map_or(false, |s| s.contains('\n')))
+            .collect();
+        for i in 0..block_arm.len().saturating_sub(1) {
+            if block_arm[i] || block_arm[i + 1] {
+                arms_vec[i].new_lines = true;
+            }
+        }
+    }
     // We will add/remove commas inside `arm.rewrite()`, and hence no separator here.
     let fmt = ListFormatting::new(arm_shape, context.config)
         .separator("")
         .preserve_newline(true);
 
     write_list(&arms_vec, &fmt)
+}
+
+/// Structural formatting (`call_args_vertical`): what a call in the body of an arm calls, for arms
+/// that can be aligned: `write!`, `Some`, `self.send`.
+fn arm_callee(context: &RewriteContext<'_>, arm: &ast::Arm) -> Option<String> {
+    if arm.guard.is_some() || !arm.attrs.is_empty() {
+        return None;
+    }
+    let body = arm.body.as_ref()?;
+    Some(match &body.kind {
+        ast::ExprKind::MacCall(mac) => format!("{}!", context.snippet(mac.path.span)),
+        ast::ExprKind::Call(callee, _) => context.snippet(callee.span).to_owned(),
+        ast::ExprKind::MethodCall(call) => {
+            format!("{}.{}", context.snippet(call.receiver.span), call.seg.ident)
+        }
+        _ => return None,
+    })
+}
+
+/// Structural formatting (`call_args_vertical`): consecutive arms whose bodies call the same
+/// function or macro are aligned on one line each when the aligned lines fit in
+/// `MAX_ALIGNED_WIDTH`, even when the call would otherwise go one argument per line or pass
+/// `max_width`: alignment wins. Returns the rewritten arms of such runs, by the start of the arm.
+fn aligned_arm_runs(
+    context: &RewriteContext<'_>,
+    arms: &[ast::Arm],
+    beginning_verts: &[Option<BytePos>],
+    shape: Shape,
+) -> std::collections::HashMap<BytePos, String> {
+    let mut out = std::collections::HashMap::new();
+    if !context.config.call_args_vertical() {
+        return out;
+    }
+    let callees: Vec<Option<String>> = arms.iter().map(|a| arm_callee(context, a)).collect();
+    // The width up to `MAX_ALIGNED_WIDTH` instead of `max_width`.
+    let max = crate::align::MAX_ALIGNED_WIDTH;
+    let wide = Shape {
+        width: shape.width + max - context.config.max_width().min(max),
+        ..shape
+    };
+    let mut i = 0;
+    while i < arms.len() {
+        let mut j = i + 1;
+        while j < arms.len() && callees[i].is_some() && callees[j] == callees[i] {
+            j += 1;
+        }
+        if j - i >= 2 {
+            let strs: Option<Vec<String>> = (i..j)
+                .map(|k| {
+                    let arm = ArmWrapper::new(&arms[k], k + 1 == arms.len(), beginning_verts[k]);
+                    let body = arms[k].body.as_ref().unwrap().span;
+                    crate::overflow::with_relaxed_vertical(body, || arm.rewrite(context, wide))
+                })
+                .collect();
+            let fits = strs.as_ref().is_some_and(|strs| {
+                let indent = shape.indent.to_string(context.config);
+                let mut text = strs
+                    .iter()
+                    .map(|s| format!("{indent}{s}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let one_line = !text.lines().any(|l| !l.starts_with(&*indent))
+                    && strs.iter().all(|s| !s.contains('\n'));
+                crate::align::align_anchors(&mut text, context.config);
+                let tab = context.config.tab_spaces();
+                one_line
+                    && text.lines().all(|l| {
+                        crate::align::display_width(l, tab) <= crate::align::MAX_ALIGNED_WIDTH
+                    })
+            });
+            if fits {
+                for (k, s) in (i..j).zip(strs.unwrap()) {
+                    out.insert(arms[k].span.lo(), s);
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// Structural formatting (`or_patterns_vertical`): one alternative per line, padded to the same
+/// width, so the `|` line up under the `>` of the `=>` that follows:
+///
+/// ```text
+/// TungErr::ConnectionClosed |
+/// TungErr::AlreadyClosed   =>
+/// ```
+///
+/// `None` for the stock layout: another pattern, a guard, or an alternative on several lines.
+fn vertical_or_pattern(
+    context: &RewriteContext<'_>,
+    arm: &ast::Arm,
+    shape: Shape,
+    has_leading_pipe: bool,
+) -> Option<String> {
+    let ast::PatKind::Or(alts) = &arm.pat.kind else {
+        return None;
+    };
+    if !context.config.or_patterns_vertical()
+        || alts.len() < 2
+        || arm.guard.is_some()
+        || has_leading_pipe
+    {
+        return None;
+    }
+    let strs: Vec<String> = alts
+        .iter()
+        .map(|p| p.rewrite(context, shape))
+        .collect::<Option<_>>()?;
+    if strs.iter().any(|s| s.contains('\n')) {
+        return None;
+    }
+    // Alternatives of the same shape are aligned in columns: `( &Method::GET, "/"           )`.
+    let mut strs = strs;
+    if context.config.anchor_alignment() {
+        crate::align_columns::align_patterns(&mut strs, context.config.tab_spaces());
+    }
+    let width = strs.iter().map(|s| s.chars().count()).max()?;
+    let pad = |s: &str| format!("{s}{}", " ".repeat(width - s.chars().count()));
+    let last = strs.len() - 1;
+    let lines: Vec<String> = strs
+        .iter()
+        .enumerate()
+        .map(|(k, s)| {
+            if k < last {
+                format!("{}  |", pad(s))
+            } else {
+                pad(s)
+            }
+        })
+        .collect();
+    Some(lines.join(&shape.indent.to_string_with_newline(context.config)))
 }
 
 fn rewrite_match_arm(
@@ -293,7 +444,12 @@ fn rewrite_match_arm(
                 .offset_left(pipe_offset, arm.span)?
         }
     };
-    let pats_str = arm.pat.rewrite_result(context, pat_shape)?;
+    let pats_str = crate::overflow::with_arm_tuples(&arm.pat, || {
+        match vertical_or_pattern(context, arm, pat_shape, has_leading_pipe) {
+            Some(s) => Ok(s),
+            None => arm.pat.rewrite_result(context, pat_shape),
+        }
+    })?;
 
     // Guard
     let block_like_pat = trimmed_last_line_width(&pats_str) <= context.config.tab_spaces();
@@ -306,14 +462,26 @@ fn rewrite_match_arm(
         new_line_guard,
     )?;
 
-    let lhs_str = combine_strs_with_missing_comments(
-        context,
-        &attrs_str,
-        &format!("{pipe_str}{pats_str}{guard_str}"),
-        missing_span,
-        shape,
-        false,
-    )?;
+    // Structural formatting: a single attribute goes on the arm's line,
+    // `align::layout_inline_attrs` moves it back unless it aligns with similar lines.
+    let gap = context.snippet(missing_span);
+    let inline_attr = context.config.one_line_attributes()
+        && arm.attrs.len() == 1
+        && !arm.attrs[0].is_doc_comment()
+        && !attrs_str.contains('\n')
+        && gap.lines().all(|l| l.trim().is_empty() || l.trim() == "//");
+    let lhs_str = if inline_attr {
+        format!("{attrs_str} {pipe_str}{pats_str}{guard_str}")
+    } else {
+        combine_strs_with_missing_comments(
+            context,
+            &attrs_str,
+            &format!("{pipe_str}{pats_str}{guard_str}"),
+            missing_span,
+            shape,
+            false,
+        )?
+    };
 
     let arrow_span = mk_sp(
         arm.pat.span.hi(),
@@ -327,6 +495,9 @@ fn rewrite_match_arm(
         guard_str.contains('\n'),
         arrow_span,
         is_last,
+        arm.guard
+            .is_none()
+            .then(|| crate::one_line_blocks::pat_parts(&arm.pat)),
     )
 }
 
@@ -402,6 +573,8 @@ pub(crate) fn rewrite_match_body(
     has_guard: bool,
     arrow_span: Span,
     is_last: bool,
+    // The components of the pattern, for a body that is a `match` (`MATCH_BODY_MAX_PARTS`).
+    pat_parts: Option<usize>,
 ) -> RewriteResult {
     let (extend, body) = flatten_arm_body(
         context,
@@ -419,7 +592,12 @@ pub(crate) fn rewrite_match_body(
 
     let combine_orig_body = |body_str: &str| {
         let block_sep = match context.config.control_brace_style() {
-            ControlBraceStyle::AlwaysNextLine if is_block => alt_block_sep,
+            // Structural formatting: an empty arm stays on one line, `_ => {}`.
+            ControlBraceStyle::AlwaysNextLine
+                if is_block && !(is_empty_block && context.config.one_line_simple_blocks()) =>
+            {
+                alt_block_sep
+            }
             _ => " ",
         };
 
@@ -547,6 +725,34 @@ pub(crate) fn rewrite_match_body(
         format_expr(body, ExprType::Statement, context, next_line_body_shape),
         next_line_body_shape.width,
     );
+    // Structural formatting: a body that is only a `match`, or an `if` without `else`, stays on the
+    // arm line, like a wrapper with a single child: it saves a block and a level of indentation,
+    // `Poll::Ready(p) => match p`. Not when the line is complex: the pattern and the matched
+    // expression or condition together have more than `MATCH_BODY_MAX_PARTS` components.
+    if context.config.match_arm_multi_line_block() && !context.inside_macro() {
+        let head = match &body.kind {
+            ast::ExprKind::Match(scrutinee, ..) => Some(scrutinee),
+            // Not with an `else`: at the arm's indentation it would read like another arm.
+            ast::ExprKind::If(cond, _, None) => Some(cond),
+            _ => None,
+        };
+        if let (Some(scrutinee), Some(parts), Ok(orig_str)) = (head, pat_parts, &orig_body) {
+            let simple =
+                parts + crate::one_line_blocks::expr_parts(scrutinee) <= MATCH_BODY_MAX_PARTS;
+            if simple && first_line_width(orig_str) <= orig_budget {
+                // It ends in a block: no comma, like an arm with a block body.
+                return Ok(format!("{pats_str} => {orig_str}"));
+            }
+        }
+    }
+    // Structural formatting: a body on several lines goes in a block, one on one line stays
+    // without.
+    if context.config.match_arm_multi_line_block() && !is_block && !context.inside_macro() {
+        let multi_line = orig_body.as_ref().map_or(true, |s| s.contains('\n'));
+        if let (true, Ok(next_line_str)) = (multi_line, &next_line_body) {
+            return combine_next_line_body(next_line_str);
+        }
+    }
     match (orig_body, next_line_body) {
         (Ok(ref orig_str), Ok(ref next_line_str))
             if prefer_next_line(orig_str, next_line_str, RhsTactics::Default) =>
@@ -567,6 +773,10 @@ pub(crate) fn rewrite_match_body(
         (Ok(ref orig_str), _) => combine_orig_body(orig_str),
     }
 }
+
+/// A match arm whose body is a `match` keeps it on the arm line up to this many components in
+/// the pattern and the matched expression together (`match_arm_multi_line_block`).
+pub(crate) const MATCH_BODY_MAX_PARTS: usize = 10;
 
 // The `if ...` guard on a match arm.
 fn rewrite_guard(

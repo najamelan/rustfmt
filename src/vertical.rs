@@ -31,9 +31,17 @@ pub(crate) trait AlignedItem {
         shape: Shape,
         prefix_max_width: usize,
     ) -> RewriteResult;
+    /// Structural formatting: whether the item has attributes other than doc comments.
+    fn has_attrs(&self) -> bool {
+        false
+    }
 }
 
 impl AlignedItem for ast::FieldDef {
+    fn has_attrs(&self) -> bool {
+        self.attrs.iter().any(|a| !a.is_doc_comment())
+    }
+
     fn skip(&self) -> bool {
         contains_skip(&self.attrs)
     }
@@ -262,10 +270,15 @@ fn rewrite_aligned_items_inner<T: AlignedItem>(
         context.config.trailing_comma()
     };
 
+    // Structural formatting: when fields have attributes, each field on several lines, with its
+    // attributes, has a blank line before and after it (decided): `#[ serde( default ) ]` /
+    // `when: …,` / blank line / `#[ serde( default ) ]` / `check: …,`.
+    let blank = context.config.spaces_within_delimiters() && fields.iter().any(|f| f.has_attrs());
     let fmt = ListFormatting::new(item_shape, context.config)
         .tactic(tactic)
         .trailing_separator(separator_tactic)
-        .preserve_newline(true);
+        .preserve_newline(true)
+        .blank_around_multiline(blank);
     write_list(&items, &fmt).ok()
 }
 

@@ -9,7 +9,7 @@ use rustc_ast::visit;
 use rustc_span::{BytePos, DUMMY_SP, Ident, Span, symbol};
 use tracing::debug;
 
-use crate::attr::filter_inline_attrs;
+use crate::attr::{attrs_with_separator, filter_inline_attrs};
 use crate::comment::{
     FindUncommented, combine_strs_with_missing_comments, contains_comment, is_last_comment_block,
     recover_comment_removed, recover_missing_comment_in_span, rewrite_missing_comment,
@@ -71,17 +71,12 @@ impl Rewrite for ast::Local {
         let mut result = if attrs_str.is_empty() {
             let_.to_owned()
         } else {
-            combine_strs_with_missing_comments(
-                context,
-                &attrs_str,
-                let_,
-                mk_sp(
-                    self.attrs.last().map(|a| a.span.hi()).unwrap(),
-                    self.span.lo(),
-                ),
-                shape,
-                false,
-            )?
+            let gap = mk_sp(
+                self.attrs.last().map(|a| a.span.hi()).unwrap(),
+                self.span.lo(),
+            );
+            let attrs_str = attrs_with_separator(context, attrs_str, gap, shape);
+            combine_strs_with_missing_comments(context, &attrs_str, let_, gap, shape, false)?
         };
         let let_kw_offset = result.len() - let_.len();
 
@@ -478,6 +473,110 @@ impl<'a> FmtVisitor<'a> {
         Ok(result)
     }
 
+    /// Structural formatting (`fn_async_body_same_line`): a function whose body is only an async
+    /// block, possibly pinned, opens it on the signature line and closes both on one line. The
+    /// pinning is boilerplate; the block holds what the function does:
+    ///
+    /// ```text
+    /// fn handle( &mut self, msg: Add ) -> Return<'_, ()> { Box::pin( async move
+    /// {
+    ///    self.count += msg.0;
+    /// })}
+    /// ```
+    pub(crate) fn async_body_fn(
+        &self,
+        fn_str: &str,
+        block: &ast::Block,
+        inner_attrs: Option<&[ast::Attribute]>,
+    ) -> Option<String> {
+        if !self.config.fn_async_body_same_line() || inner_attrs.map_or(false, |a| !a.is_empty()) {
+            return None;
+        }
+        let [stmt] = block.stmts.as_slice() else {
+            return None;
+        };
+        let ast::StmtKind::Expr(expr) = &stmt.kind else {
+            return None;
+        };
+        let async_block = |e: &ast::Expr| match &e.kind {
+            ast::ExprKind::Gen(_, b, ast::CoroutineKind::Async, decl) => Some((b.clone(), *decl)),
+            _ => None,
+        };
+        let (open, close, (inner, decl)) = match &expr.kind {
+            ast::ExprKind::Gen(..) => ("", "}", async_block(expr)?),
+            ast::ExprKind::Call(f, args)
+                if args.len() == 1 && self.snippet(f.span) == "Box::pin" =>
+            {
+                ("Box::pin( ", ")}", async_block(&args[0])?)
+            }
+            ast::ExprKind::MethodCall(call)
+                if call.args.is_empty() && call.seg.ident.name.as_str() == "boxed" =>
+            {
+                ("", ".boxed() }", async_block(&call.receiver)?)
+            }
+            _ => return None,
+        };
+        // Comments outside the async block have no place in this layout.
+        let before = mk_sp(block.span.lo(), inner.span.lo());
+        let after = mk_sp(inner.span.hi(), block.span.hi());
+        if contains_comment(self.snippet(before)) || contains_comment(self.snippet(after)) {
+            return None;
+        }
+        let header = self
+            .snippet(decl)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        // An empty async block stays on the signature line: `{ Box::pin( async {} ) }`.
+        if inner.stmts.is_empty() && !contains_comment(self.snippet(inner.span)) {
+            let close = match close {
+                ")}" => " ) }",
+                ".boxed() }" => ".boxed() }",
+                _ => " }",
+            };
+            let line = format!("{fn_str} {{ {open}{header} {{}}{close}");
+            let indent = (!line.contains('\n')).then(|| self.block_indent.width());
+            let indent = indent.unwrap_or(0);
+            let width = indent + last_line_width(&line, self.config.tab_spaces());
+            return (width <= crate::align::MAX_ALIGNED_WIDTH).then_some(line);
+        }
+        let first = format!("{fn_str} {{ {open}{header}");
+        let width = if first.contains('\n') {
+            last_line_width(&first, self.config.tab_spaces())
+        } else {
+            self.block_indent.width() + first.chars().count()
+        };
+        if width > self.config.max_width() {
+            return None;
+        }
+        let context = self.get_context();
+        let mut visitor = FmtVisitor::from_context(&context);
+        visitor.block_indent = self.block_indent;
+        visitor.last_pos = inner.span.lo();
+        visitor.visit_block(&inner, None, true);
+        let body = visitor.buffer.trim();
+        let indent = self.block_indent.to_string_with_newline(self.config);
+        Some(format!("{first}{indent}{body}{close}"))
+    }
+
+    /// Structural formatting (`one_line_like_fns`): a short function next to a like one, on one
+    /// line.
+    pub(crate) fn single_line_like_fn(
+        &self,
+        fn_str: &str,
+        block: &ast::Block,
+        inner_attrs: Option<&[ast::Attribute]>,
+    ) -> Option<String> {
+        if fn_str.contains('\n') || inner_attrs.map_or(false, |a| !a.is_empty()) {
+            return None;
+        }
+        let res = Stmt::from_ast_node(block.stmts.first()?, true)
+            .rewrite(&self.get_context(), self.shape())?;
+        let width = self.block_indent.width() + fn_str.len() + res.len() + 5;
+        (!res.contains('\n') && width <= crate::align::MAX_ALIGNED_WIDTH)
+            .then(|| format!("{fn_str} {{ {res} }}"))
+    }
+
     pub(crate) fn single_line_fn(
         &self,
         fn_str: &str,
@@ -804,12 +903,137 @@ impl<'a> FmtVisitor<'a> {
     }
 }
 
+// Structural formatting (fork only): `one_line_type_impls`.
+thread_local! {
+    /// The impls `FmtVisitor::mark_one_line_impls` puts on one line.
+    pub(crate) static ONE_LINE_IMPLS: std::cell::RefCell<std::collections::HashSet<BytePos>> =
+        Default::default();
+}
+
+/// For a trait impl whose only item is a plain `type X = …;`, its trait and the name of the type:
+/// impls with the same key next to each other go on one line, `impl Message for Add { type Return
+/// = (); }`.
+pub(crate) fn one_line_impl_key(context: &RewriteContext<'_>, item: &ast::Item) -> Option<String> {
+    let ast::ItemKind::Impl(iimpl) = &item.kind else {
+        return None;
+    };
+    let of_trait = iimpl.of_trait.as_deref()?;
+    let [assoc] = iimpl.items.as_slice() else {
+        return None;
+    };
+    let ast::AssocItemKind::Type(ty_alias) = &assoc.kind else {
+        return None;
+    };
+    let plain = assoc.attrs.is_empty()
+        && ty_alias.generics.params.is_empty()
+        && ty_alias.generics.where_clause.predicates.is_empty()
+        && ty_alias.after_where_clause.predicates.is_empty()
+        && ty_alias.bounds.is_empty()
+        && ty_alias.ty.is_some()
+        && iimpl.generics.where_clause.predicates.is_empty();
+    let snippet = context.snippet(item.span);
+    if !plain || contains_comment(snippet) {
+        return None;
+    }
+    let path = context.snippet(of_trait.trait_ref.path.span);
+    Some(format!("{path}::{}", ty_alias.ident))
+}
+
+/// For a struct definition that may go on one line, its attributes (`one_line_like_structs`):
+/// structs with the same key next to each other go on one line, so they can be aligned:
+/// `#[ derive( Debug ) ] pub struct SetNick { pub nick: String }`.
+pub(crate) fn one_line_struct_key(
+    context: &RewriteContext<'_>,
+    item: &ast::Item,
+) -> Option<String> {
+    let ast::ItemKind::Struct(_, generics, def) = &item.kind else {
+        return None;
+    };
+    if !generics.where_clause.predicates.is_empty() {
+        return None;
+    }
+    let fields: &[ast::FieldDef] = match def {
+        ast::VariantData::Struct { fields, .. } | ast::VariantData::Tuple(fields, _) => fields,
+        ast::VariantData::Unit(..) => &[],
+    };
+    if fields.iter().any(|f| !f.attrs.is_empty()) || contains_comment(context.snippet(item.span)) {
+        return None;
+    }
+    let attrs: Vec<String> = item
+        .attrs
+        .iter()
+        .filter(|a| !a.is_doc_comment())
+        .map(|a| context.snippet(a.span).split_whitespace().collect())
+        .collect();
+    Some(format!("struct {}", attrs.join(" ")))
+}
+
+/// Structural formatting (`one_line_like_fns`): for a short function, its signature without its
+/// name, so that like functions next to each other can go on one line and be aligned:
+/// `async fn bob  ( conn: Endpoint ) { subscriber( conn, "Bob"   ).await; }`. Short: a body of
+/// one statement of at most `MATCH_BODY_MAX_PARTS` components, and the whole on one line well
+/// within `max_width`.
+pub(crate) fn one_line_fn_key(context: &RewriteContext<'_>, item: &ast::Item) -> Option<String> {
+    let ast::ItemKind::Fn(f) = &item.kind else {
+        return None;
+    };
+    let body = f.body.as_ref()?;
+    let [stmt] = &body.stmts[..] else {
+        return None;
+    };
+    let simple = matches!(stmt.kind, ast::StmtKind::Expr(..) | ast::StmtKind::Semi(..));
+    let snippet = context.snippet(item.span);
+    if !simple
+        || !item.attrs.is_empty()
+        || !f.generics.where_clause.predicates.is_empty()
+        || contains_comment(snippet)
+        || crate::one_line_blocks::stmt_parts(stmt) > crate::matches::MATCH_BODY_MAX_PARTS
+    {
+        return None;
+    }
+    // Well within `max_width` written on one line, whatever the indentation.
+    let one_line = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.len() > context.config.max_width() - 20 {
+        return None;
+    }
+    let sig = context.snippet(mk_sp(item.span.lo(), body.span.lo()));
+    let name = item.kind.ident()?.as_str().to_owned();
+    let sig: String = sig.split_whitespace().collect();
+    Some(format!("fn {}", sig.replacen(&name, "", 1)))
+}
+
+/// `impl Message for Add { type Return = (); }`, if it fits.
+fn format_impl_one_line(
+    context: &RewriteContext<'_>,
+    item: &ast::Item,
+    iimpl: &ast::Impl,
+    offset: Indent,
+) -> Option<String> {
+    let header = format_impl_ref_and_type(context, item, iimpl, offset).ok()?;
+    let mut visitor = FmtVisitor::from_context(context);
+    visitor.block_indent = offset.block_only().block_indent(context.config);
+    let assoc = &iimpl.items[0];
+    visitor.last_pos = assoc.span.lo();
+    visitor.visit_impl_items(&iimpl.items);
+    let body = visitor.buffer.trim();
+    let line = format!("{header} {{ {body} }}");
+    let width = offset.width() + line.chars().count();
+    (!line.contains('\n') && width <= crate::align::MAX_ALIGNED_WIDTH).then_some(line)
+}
+
 pub(crate) fn format_impl(
     context: &RewriteContext<'_>,
     item: &ast::Item,
     iimpl: &ast::Impl,
     offset: Indent,
 ) -> RewriteResult {
+    if ONE_LINE_IMPLS.with(|s| s.borrow().contains(&item.span.lo()))
+        && one_line_impl_key(context, item).is_some()
+    {
+        if let Some(line) = format_impl_one_line(context, item, iimpl, offset) {
+            return Ok(line);
+        }
+    }
     let ast::Impl {
         generics,
         self_ty,
@@ -1444,6 +1668,29 @@ fn format_unit_struct(
     Some(format!("{header_str}{generics_str};"))
 }
 
+/// `format_struct_struct` without keeping a one-line struct on one line.
+fn format_struct_struct_multi_line(
+    context: &RewriteContext<'_>,
+    struct_parts: &StructParts<'_>,
+    fields: &[ast::FieldDef],
+    offset: Indent,
+) -> Option<String> {
+    let config = context.config.clone();
+    let mut config = config;
+    config.set().one_line_struct_def(false);
+    let context = RewriteContext {
+        config: &config,
+        ..context.clone()
+    };
+    let lo = struct_parts.span.lo();
+    let marked = ONE_LINE_IMPLS.with(|s| s.borrow_mut().remove(&lo));
+    let result = format_struct_struct(&context, struct_parts, fields, offset, None);
+    if marked {
+        ONE_LINE_IMPLS.with(|s| s.borrow_mut().insert(lo));
+    }
+    result
+}
+
 pub(crate) fn format_struct_struct(
     context: &RewriteContext<'_>,
     struct_parts: &StructParts<'_>,
@@ -1466,12 +1713,23 @@ pub(crate) fn format_struct_struct(
         context.snippet_provider.span_after(span, "{")
     };
 
+    // Structural formatting: a struct written on one line stays there when it fits,
+    // `struct MyActor { count: u8 }`, and so does one next to a like struct
+    // (`one_line_like_structs`).
+    let marked = ONE_LINE_IMPLS.with(|s| s.borrow().contains(&span.lo()));
+    let keep_one_line = !fields.is_empty()
+        && (marked
+            || context.config.one_line_struct_def()
+                && context
+                    .snippet_provider
+                    .span_to_snippet(span)
+                    .map_or(false, |s| !s.contains('\n')));
     let generics_str = match struct_parts.generics {
         Some(g) => format_generics(
             context,
             g,
             context.config.brace_style(),
-            if fields.is_empty() {
+            if fields.is_empty() || keep_one_line {
                 BracePos::ForceSameLine
             } else {
                 BracePos::Auto
@@ -1484,7 +1742,9 @@ pub(crate) fn format_struct_struct(
         None => {
             // 3 = ` {}`, 2 = ` {`.
             let overhead = if fields.is_empty() { 3 } else { 2 };
-            if (context.config.brace_style() == BraceStyle::AlwaysNextLine && !fields.is_empty())
+            if (context.config.brace_style() == BraceStyle::AlwaysNextLine
+                && !fields.is_empty()
+                && !keep_one_line)
                 || context.config.max_width() < overhead + result.len()
             {
                 format!("\n{}{{", offset.block_only().to_string(context.config))
@@ -1515,8 +1775,11 @@ pub(crate) fn format_struct_struct(
 
     // 3 = ` ` and ` }`
     let one_line_budget = context.budget(result.len() + 3 + offset.width());
-    let one_line_budget =
-        one_line_width.map_or(0, |one_line_width| min(one_line_width, one_line_budget));
+    let one_line_budget = if keep_one_line {
+        one_line_budget
+    } else {
+        one_line_width.map_or(0, |one_line_width| min(one_line_width, one_line_budget))
+    };
 
     let items_str = rewrite_with_alignment(
         fields,
@@ -1532,6 +1795,9 @@ pub(crate) fn format_struct_struct(
         && !last_line_contains_single_line_comment(&items_str)
     {
         Some(format!("{result} {items_str} }}"))
+    } else if keep_one_line {
+        // It does not fit after all: the usual layout, with the brace on its own line.
+        format_struct_struct_multi_line(context, struct_parts, fields, offset)
     } else {
         Some(format!(
             "{}\n{}{}\n{}}}",
@@ -2551,6 +2817,14 @@ fn rewrite_fn_base(
         multi_line_ret_str,
     );
 
+    // Structural formatting: `fn new( capacity: usize )`. 2 = the inner spaces.
+    let params_spaced = context.config.spaces_within_delimiters() && !fd.inputs.is_empty();
+    let one_line_budget = if params_spaced {
+        one_line_budget.saturating_sub(2)
+    } else {
+        one_line_budget
+    };
+
     debug!(
         "rewrite_fn_base: one_line_budget: {}, multi_line_budget: {}, param_indent: {:?}",
         one_line_budget, multi_line_budget, param_indent
@@ -2590,22 +2864,62 @@ fn rewrite_fn_base(
         fd.c_variadic(),
     )?;
 
-    let put_params_in_block = match context.config.indent_style() {
+    let mut param_str = param_str;
+    let mut put_params_in_block = match context.config.indent_style() {
         IndentStyle::Block => param_str.contains('\n') || param_str.len() > one_line_budget,
         _ => false,
     } && !fd.inputs.is_empty();
+
+    // Structural formatting (`fn_return_next_line`): parameters that fit on the header line stay
+    // there; the return type moves to its own line instead (below).
+    let structural_sig = context.config.fn_return_next_line();
+    if structural_sig && put_params_in_block && !contains_comment(context.snippet(params_span)) {
+        let pad = if params_spaced { 2 } else { 0 };
+        // 1 = `)`
+        let used = last_line_used_width(&result, indent.width(), context.config.tab_spaces());
+        let budget = context.config.max_width().saturating_sub(used + 1 + pad);
+        let one_line = rewrite_params(
+            context,
+            &fd.inputs,
+            budget,
+            multi_line_budget,
+            indent,
+            param_indent,
+            params_span,
+            fd.c_variadic(),
+        );
+        let fits = |p: &String| !p.contains('\n') && p.len() <= budget;
+        if let Some(one_line) = one_line.ok().filter(fits) {
+            param_str = one_line;
+            put_params_in_block = false;
+        }
+    }
 
     let mut params_last_line_contains_comment = false;
     let mut no_params_and_over_max_width = false;
 
     if put_params_in_block {
         param_indent = indent.block_indent(context.config);
+        if structural_sig {
+            // `fn name` / `(` / one parameter per line, commas aligned / `)`.
+            result.pop();
+            result.push_str(&indent.to_string_with_newline(context.config));
+            result.push('(');
+            let count = fd.inputs.len() + usize::from(fd.c_variadic());
+            param_str = crate::overflow::align_commas(&param_str, count);
+        }
         result.push_str(&param_indent.to_string_with_newline(context.config));
         result.push_str(&param_str);
         result.push_str(&indent.to_string_with_newline(context.config));
         result.push(')');
     } else {
-        result.push_str(&param_str);
+        if params_spaced && !param_str.contains('\n') {
+            result.push(' ');
+            result.push_str(&param_str);
+            result.push(' ');
+        } else {
+            result.push_str(&param_str);
+        }
         let used_width = last_line_used_width(&result, indent.width(), context.config.tab_spaces())
             + first_line_width(&ret_str);
         // Put the closing brace on the next line if it overflows the max width.
@@ -2661,7 +2975,17 @@ fn rewrite_fn_base(
                 sig_length > context.config.max_width()
             }
         };
-        let ret_shape = if ret_should_indent {
+        // Structural formatting: `)`, a blank line, then `-> Type` indented on its own line. No
+        // blank line after a `)` on its own line (decided, `err_ctx`).
+        let structural_ret = structural_sig && (put_params_in_block || ret_should_indent);
+        let ret_shape = if structural_ret {
+            let ret_indent = indent.block_indent(context.config);
+            if !put_params_in_block {
+                result.push('\n');
+            }
+            result.push_str(&ret_indent.to_string_with_newline(context.config));
+            Shape::indented(ret_indent, context.config)
+        } else if ret_should_indent {
             if context.config.style_edition() <= StyleEdition::Edition2021
                 || context.config.indent_style() == IndentStyle::Visual
             {

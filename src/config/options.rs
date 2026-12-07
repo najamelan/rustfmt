@@ -722,6 +722,30 @@ config_option_with_style_edition_default!(
     InlineAttributeWidth, usize, _ => 0;
     FormatGeneratedFiles, bool, _ => true;
     GeneratedMarkerLineSearchLimit, usize, _ => 5;
+    SpacesWithinDelimiters, bool, _ => false;
+    StructuralBlankLines, bool, _ => false;
+    OneLineSimpleBlocks, bool, _ => false;
+    BlockExprBraceNextLine, bool, _ => false;
+    OneLineAttributes, bool, _ => false;
+    AttributeSeparatorLines, bool, _ => false;
+    AnchorAlignment, bool, _ => false;
+    StructLitBraceNextLine, bool, _ => false;
+    WhereAlignedBlock, bool, _ => false;
+    ChainAfterClosingBrace, bool, _ => false;
+    OneLineStructDef, bool, _ => false;
+    OneLineTypeImpls, bool, _ => false;
+    OneLineLikeStructs, bool, _ => false;
+    OneLineLikeFns, bool, _ => false;
+    BoolChainSplit, bool, _ => false;
+    FnAsyncBodySameLine, bool, _ => false;
+    MatchArmCommasAligned, bool, _ => false;
+    FnReturnNextLine, bool, _ => false;
+    UseAlignedBlock, bool, _ => false;
+    CallArgsVertical, bool, _ => false;
+    OrPatternsVertical, bool, _ => false;
+    MatchArmMultiLineBlock, bool, _ => false;
+    ChainBlankAfterRoot, bool, _ => false;
+    RhsNextLineBlank, bool, _ => false;
 
     // Options that can change the source code beyond whitespace/blocks (somewhat linty things)
     MergeDerives, bool, _ => true;

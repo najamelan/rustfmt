@@ -148,7 +148,28 @@ pub(crate) fn rewrite_chain(
 ) -> RewriteResult {
     let chain = Chain::from_ast(expr, context);
     debug!("rewrite_chain {:?} {:?}", chain, shape);
+    // Structural formatting: a chain nested in call arguments splits sooner
+    // (`overflow::is_nested_call_arg`).
+    let arg = crate::overflow::is_nested_call_arg(expr.span);
+    let was = ARG_CHAIN.with(|a| a.replace(arg));
+    // A chain that is a call argument has no blank line after its root: the argument list sets
+    // it apart (`overflow::space_chain_args`).
+    let in_args = crate::overflow::is_call_arg(expr.span);
+    let was_in_args = IN_ARGS.with(|a| a.replace(in_args));
+    let result = rewrite_chain_inner(chain, context, shape);
+    ARG_CHAIN.with(|a| a.set(was));
+    IN_ARGS.with(|a| a.set(was_in_args));
+    result
+}
 
+thread_local! {
+    /// Whether the chain being formatted is nested in call arguments.
+    static ARG_CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the chain being formatted is a call argument.
+    static IN_ARGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rewrite_chain_inner(chain: Chain, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
     // If this is just an expression with some `?`s, then format it trivially and
     // return early.
     if chain.children.is_empty() {
@@ -747,7 +768,12 @@ impl<'a> ChainFormatterShared<'a> {
         let one_line_budget = if self.child_count == 1 {
             shape.width
         } else {
-            min(shape.width, context.config.chain_width())
+            let width = if ARG_CHAIN.with(|a| a.get()) {
+                crate::overflow::ARG_CHAIN_MAX_CHARS
+            } else {
+                context.config.chain_width()
+            };
+            min(shape.width, width)
         }
         .saturating_sub(almost_total);
 
@@ -846,13 +872,23 @@ impl<'a> ChainFormatterShared<'a> {
         let children_iter = self.children.iter();
         let iter = rewrite_iter.zip(children_iter);
 
+        // Structural formatting (`chain_blank_after_root`): a chain on several lines has a blank
+        // line between its root and its first call.
+        let mut blank = !self.fits_single_line
+            && context.config.chain_blank_after_root()
+            && !IN_ARGS.with(|a| a.get());
         for (rewrite, chain_item) in iter {
             match chain_item.kind {
                 ChainItemKind::Comment(_, CommentPosition::SameLine) => result.push(' '),
                 ChainItemKind::Comment(_, CommentPosition::DifferentLine) => {
                     result.push_str(&connector)
                 }
-                _ => result.push_str(&connector),
+                _ => {
+                    if std::mem::take(&mut blank) {
+                        result.push('\n');
+                    }
+                    result.push_str(&connector)
+                }
             }
             result.push_str(rewrite);
         }
@@ -904,6 +940,27 @@ impl<'a> ChainFormatter for ChainFormatterBlock<'a> {
             self.shared.children = &self.shared.children[1..];
             if self.shared.children.is_empty() {
                 break;
+            }
+        }
+        // Structural formatting: `}.boxed()`, the first call goes on the line of a closing brace.
+        if context.config.chain_after_closing_brace()
+            && root_ends_with_block
+            && root_rewrite.contains('\n')
+            && root_rewrite.trim_end().ends_with(['}', ')'])
+        {
+            // As many calls as fit: `}.instrument( span ).boxed()`.
+            while let Some(item) = self.shared.children.first() {
+                let last = trimmed_last_line_width(&root_rewrite);
+                let joined = match item.kind {
+                    ChainItemKind::Comment(..) => None,
+                    _ => shape
+                        .offset_left_opt(last)
+                        .and_then(|s| item.rewrite_result(context, s).ok())
+                        .filter(|rw| !rw.contains('\n')),
+                };
+                let Some(rw) = joined else { break };
+                root_rewrite.push_str(&rw);
+                self.shared.children = &self.shared.children[1..];
             }
         }
         self.shared.rewrites.push(root_rewrite);

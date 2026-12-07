@@ -27,6 +27,8 @@ pub(crate) struct ListFormatting<'a> {
     ends_with_newline: bool,
     // Remove newlines between list elements for expressions.
     preserve_newline: bool,
+    // Structural formatting: a blank line before and after each item on several lines.
+    blank_around_multiline: bool,
     // Nested import lists get some special handling for the "Mixed" list type
     nested: bool,
     // Whether comments should be visually aligned.
@@ -44,6 +46,7 @@ impl<'a> ListFormatting<'a> {
             shape,
             ends_with_newline: true,
             preserve_newline: false,
+            blank_around_multiline: false,
             nested: false,
             align_comments: true,
             config,
@@ -72,6 +75,11 @@ impl<'a> ListFormatting<'a> {
 
     pub(crate) fn ends_with_newline(mut self, ends_with_newline: bool) -> Self {
         self.ends_with_newline = ends_with_newline;
+        self
+    }
+
+    pub(crate) fn blank_around_multiline(mut self, blank: bool) -> Self {
+        self.blank_around_multiline = blank;
         self
     }
 
@@ -329,6 +337,13 @@ where
             DefinitiveListTactic::Vertical
                 if !first && !inner_item.is_empty() && !result.is_empty() =>
             {
+                // A blank line before an item on several lines, unless there is one already.
+                if formatting.blank_around_multiline
+                    && inner_item.contains('\n')
+                    && !result.ends_with('\n')
+                {
+                    result.push('\n');
+                }
                 result.push('\n');
                 result.push_str(indent_str);
             }
@@ -508,10 +523,10 @@ where
             item_max_width = None;
         }
 
-        if formatting.preserve_newline
+        let blank_after = formatting.blank_around_multiline && inner_item.contains('\n');
+        if (formatting.preserve_newline && item.new_lines || blank_after)
             && !last
             && tactic == DefinitiveListTactic::Vertical
-            && item.new_lines
         {
             item_max_width = None;
             result.push('\n');
@@ -944,6 +959,7 @@ pub(crate) fn struct_lit_formatting<'a>(
         shape,
         ends_with_newline,
         preserve_newline: true,
+        blank_around_multiline: false,
         nested: false,
         align_comments: true,
         config: context.config,

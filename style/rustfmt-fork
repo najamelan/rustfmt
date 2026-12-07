@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Run the locally built rustfmt fork (../rustfmt) with its toolchain's libraries.
+src="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$src" || exit 1
+target=$(cargo metadata --format-version 1 --no-deps 2>/dev/null | jq -r .target_directory)
+sysroot=$(rustc --print sysroot)   # rustc from rustfmt's pinned toolchain
+cd - >/dev/null
+LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" exec "$target/release/rustfmt" "$@"

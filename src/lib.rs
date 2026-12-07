@@ -62,7 +62,11 @@ macro_rules! static_regex {
     }};
 }
 
+mod align;
+mod align_columns;
+mod align_cost;
 mod attr;
+mod blank_lines;
 mod chains;
 mod closures;
 mod comment;
@@ -81,6 +85,7 @@ mod macros;
 mod matches;
 mod missed_spans;
 pub(crate) mod modules;
+mod one_line_blocks;
 mod overflow;
 mod pairs;
 mod parse;
@@ -101,8 +106,10 @@ mod string;
 #[cfg(test)]
 mod test;
 mod types;
+mod use_block;
 mod vertical;
 pub(crate) mod visitor;
+mod where_layout;
 
 /// The various errors that can occur during formatting. Note that not all of
 /// these can currently be propagated to clients.

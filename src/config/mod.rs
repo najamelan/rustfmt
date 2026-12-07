@@ -165,6 +165,56 @@ create_config! {
     generated_marker_line_search_limit: GeneratedMarkerLineSearchLimit, false, "Number of lines to \
         check for a `@generated` marker when `format_generated_files` is enabled";
 
+    // Structural formatting (this fork only)
+    spaces_within_delimiters: SpacesWithinDelimiters, false,
+        "Put spaces inside (), <> and [] lists that fit on one line";
+    structural_blank_lines: StructuralBlankLines, false,
+        "Set the blank lines between items and statements from what they are";
+    one_line_simple_blocks: OneLineSimpleBlocks, false,
+        "Put a block with a single simple statement on one line";
+    block_expr_brace_next_line: BlockExprBraceNextLine, false,
+        "Put the opening brace of a multi-line async block or closure body on its own line";
+    one_line_attributes: OneLineAttributes, false,
+        "A single attribute on its item's line for async_fn and for aligned one-line items";
+    attribute_separator_lines: AttributeSeparatorLines, false,
+        "Put an empty `//` line after the doc comments and after the attributes of an item";
+    anchor_alignment: AnchorAlignment, false,
+        "Align consecutive lines on their first `=`, `:` or `=>`";
+    struct_lit_brace_next_line: StructLitBraceNextLine, false,
+        "Multi-line struct literal or pattern: brace on its own line; keep the layout as written";
+    where_aligned_block: WhereAlignedBlock, false,
+        "`where` on the header line for one short bound, else an aligned block";
+    chain_after_closing_brace: ChainAfterClosingBrace, false,
+        "Put the first call of a chain on the line of the closing brace of its root: `}.boxed()`";
+    one_line_struct_def: OneLineStructDef, false,
+        "Keep a struct definition written on one line there when it fits";
+    match_arm_commas_aligned: MatchArmCommasAligned, false,
+        "One-line match arms next to each other align their commas; a last arm alone has none";
+    fn_async_body_same_line: FnAsyncBodySameLine, false,
+        "A function body that is only a (pinned) async block opens it on the signature line";
+    one_line_like_structs: OneLineLikeStructs, false,
+        "A struct next to one with the same attributes goes on one line, so they can be aligned";
+    one_line_like_fns: OneLineLikeFns, false,
+        "A short function next to one with the same signature goes on one line, to be aligned";
+    bool_chain_split: BoolChainSplit, false,
+        "A `&&` or `||` chain of 60 characters or more goes one operand per line, aligned";
+    one_line_type_impls: OneLineTypeImpls, false,
+        "Impls of one `type X = …;` next to a like one stay on one line: `impl M for A { … }`";
+    fn_return_next_line: FnReturnNextLine, false,
+        "Long signature: `->` on its own line; params one per line, `(` alone, if they don't fit";
+    use_aligned_block: UseAlignedBlock, false,
+        "A `use` that does not fit on one line becomes a block in aligned columns";
+    call_args_vertical: CallArgsVertical, false,
+        "Split calls and attribute lists: `(` on its own line, one item per line, commas aligned";
+    or_patterns_vertical: OrPatternsVertical, false,
+        "A match arm's or-pattern goes one alternative per line, `|` aligned with `=>`";
+    match_arm_multi_line_block: MatchArmMultiLineBlock, false,
+        "A match arm body that takes several lines goes in a block, one on one line stays without";
+    chain_blank_after_root: ChainBlankAfterRoot, false,
+        "A chain with one call per line has a blank line between its root and its first call";
+    rhs_next_line_blank: RhsNextLineBlank, false,
+        "A value that goes on the line after `=` has a blank line before it";
+
     // Options that can change the source code beyond whitespace/blocks (somewhat linty things)
     merge_derives: MergeDerives, true, "Merge multiple `#[derive(...)]` into a single one";
     use_try_shorthand: UseTryShorthand, true, "Replace uses of the try! macro by the ? shorthand";
@@ -820,6 +870,30 @@ version = "One"
 inline_attribute_width = 0
 format_generated_files = true
 generated_marker_line_search_limit = 5
+spaces_within_delimiters = false
+structural_blank_lines = false
+one_line_simple_blocks = false
+block_expr_brace_next_line = false
+one_line_attributes = false
+attribute_separator_lines = false
+anchor_alignment = false
+struct_lit_brace_next_line = false
+where_aligned_block = false
+chain_after_closing_brace = false
+one_line_struct_def = false
+match_arm_commas_aligned = false
+fn_async_body_same_line = false
+one_line_like_structs = false
+one_line_like_fns = false
+bool_chain_split = false
+one_line_type_impls = false
+fn_return_next_line = false
+use_aligned_block = false
+call_args_vertical = false
+or_patterns_vertical = false
+match_arm_multi_line_block = false
+chain_blank_after_root = false
+rhs_next_line_blank = false
 merge_derives = true
 use_try_shorthand = false
 use_field_init_shorthand = false
@@ -913,6 +987,30 @@ version = "Two"
 inline_attribute_width = 0
 format_generated_files = true
 generated_marker_line_search_limit = 5
+spaces_within_delimiters = false
+structural_blank_lines = false
+one_line_simple_blocks = false
+block_expr_brace_next_line = false
+one_line_attributes = false
+attribute_separator_lines = false
+anchor_alignment = false
+struct_lit_brace_next_line = false
+where_aligned_block = false
+chain_after_closing_brace = false
+one_line_struct_def = false
+match_arm_commas_aligned = false
+fn_async_body_same_line = false
+one_line_like_structs = false
+one_line_like_fns = false
+bool_chain_split = false
+one_line_type_impls = false
+fn_return_next_line = false
+use_aligned_block = false
+call_args_vertical = false
+or_patterns_vertical = false
+match_arm_multi_line_block = false
+chain_blank_after_root = false
+rhs_next_line_blank = false
 merge_derives = true
 use_try_shorthand = false
 use_field_init_shorthand = false

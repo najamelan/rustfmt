@@ -17,6 +17,42 @@ To enable unstable options, set `unstable_features = true` in `rustfmt.toml` or 
 
 Below you find a detailed visual guide on all the supported configuration options of rustfmt:
 
+## `anchor_alignment`
+
+Structural formatting, this fork only. Align consecutive lines with the same indentation on their first
+`=`, `:` or `=>` outside delimiters. A blank line, a line without such an anchor or with another
+indentation ends a group. A new group starts when the widths before the anchor differ by 25
+characters or more (the line at the split goes with the side closer in width), and a group that would pass 150 columns is not aligned. For `:` the padding
+goes before the colon. Set `struct_field_align_threshold = 0` with it.
+
+Columns after the anchor are aligned too: the text before a delimiter, each argument and the
+closing delimiters, with the same spacing inside a delimiter on every line. This applies to the
+fields and variants of a type and to `mod x;` lines, which also get an aligned trailing `,` or `;`,
+and to other lines that share at least 55% of their tokens, where a delimiter is only aligned after
+the same call on every line (or in a method chain).
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    let ipsum = 1;
+    let dolor_sit = 2;
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    let ipsum     = 1;
+    let dolor_sit = 2;
+}
+```
+
 ## `array_width`
 
 Maximum width of an array literal before falling back to vertical formatting.
@@ -40,6 +76,34 @@ Maximum width of the args of a function-like attributes before falling back to v
 By default this option is set as a percentage of [`max_width`](#max_width) provided by [`use_small_heuristics`](#use_small_heuristics), but a value set directly for `attr_fn_like_width` will take precedence.
 
 See also [`max_width`](#max_width) and [`use_small_heuristics`](#use_small_heuristics)
+
+## `attribute_separator_lines`
+
+Structural formatting, this fork only. Put an empty `//` line after the doc comments and after the
+attributes of an item or statement, when they stand on their own lines. Attributes that share a
+line with their item get none. An empty `///` line at the end of a doc comment becomes the `//`.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+/// Lorem ipsum.
+#[derive(Debug)]
+struct Dolor;
+```
+
+#### `true`:
+
+```rust
+/// Lorem ipsum.
+//
+#[derive(Debug)]
+//
+struct Dolor;
+```
 
 ## `binop_separator`
 
@@ -78,6 +142,38 @@ fn main() {
 
     let range = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..
         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+}
+```
+
+## `block_expr_brace_next_line`
+
+Structural formatting, this fork only. Put the opening brace of a multi-line `async` block or closure body
+on its own line, indented like the closing brace.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    let ipsum = move || {
+        dolor();
+        sit();
+    };
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    let ipsum = move ||
+    {
+        dolor();
+        sit();
+    };
 }
 ```
 
@@ -292,6 +388,113 @@ struct Dolor<T>
 where
     T: Eq, {
     sit: T,
+}
+```
+
+## `call_args_vertical`
+
+Structural formatting, this fork only. A call or macro call with at least 4 arguments that together take
+at least 57 characters is written one argument per line, unless it is itself an argument of a
+call. Any call or attribute list broken over several lines puts `(` on its own line, aligns the
+commas and ends with a comma (not for a single argument, nor in macros that may not accept one).
+Consecutive match arms whose bodies call the same function or macro stay on one line each when,
+aligned, they fit in 150 columns.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    let ipsum = Dolor::new(
+        sit.amet(),
+        consectetur.adipiscing(),
+        elit.sed_do(),
+        eiusmod.tempor(),
+    );
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    let ipsum = Dolor::new
+    (
+        sit.amet()               ,
+        consectetur.adipiscing() ,
+        elit.sed_do()            ,
+        eiusmod.tempor()         ,
+    );
+}
+```
+
+## `chain_after_closing_brace`
+
+Structural formatting, this fork only. When the root of a method chain ends with a closing brace, like a
+multi-line `async` block or a call with a block argument, the calls that fit go on that line:
+`}.boxed()`, `}).expect( "spawn" )`.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    let ipsum = spawn(move || {
+        dolor();
+        sit();
+    })
+    .expect("spawn");
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    let ipsum = spawn(move || {
+        dolor();
+        sit();
+    }).expect("spawn");
+}
+```
+
+## `chain_blank_after_root`
+
+Structural formatting, this fork only. A chain written one call per line has a blank line between its
+root and its first call.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    let ipsum = Dolor::builder()
+        .sit_amet(consectetur)
+        .adipiscing(elit)
+        .sed_do_eiusmod()
+        .build();
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    let ipsum = Dolor::builder()
+
+        .sit_amet(consectetur)
+        .adipiscing(elit)
+        .sed_do_eiusmod()
+        .build();
 }
 ```
 
@@ -916,6 +1119,58 @@ fn lorem() -> usize {
 
 See also [`control_brace_style`](#control_brace_style).
 
+
+## `fn_return_next_line`
+
+Structural formatting, this fork only. When a signature does not fit on one line but the header with its
+parameters does, the parameters stay on one line and the return type goes on its own line after a
+blank line, indented, starting with `->`. When the parameters do not fit either, the name stands
+alone, `(` and `)` are on their own lines, one parameter per line with the commas aligned, and the
+return type follows on the next line, without a blank line.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem(
+    ipsum: usize,
+    dolor: usize,
+    sit: usize,
+    amet: usize,
+    consectetur: usize,
+) -> Result<Vec<usize>, ()> {
+}
+
+fn adipiscing(
+    elit: Vec<usize>,
+    sed: Option<usize>,
+    eiusmod: HashMap<String, usize>,
+    tempor_incididunt: usize,
+) -> usize {
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem(ipsum: usize, dolor: usize, sit: usize, amet: usize, consectetur: usize)
+
+    -> Result<Vec<usize>, ()> {
+}
+
+fn adipiscing
+(
+    elit: Vec<usize>                ,
+    sed: Option<usize>              ,
+    eiusmod: HashMap<String, usize> ,
+    tempor_incididunt: usize        ,
+)
+    -> usize {
+}
+```
 
 ## `force_explicit_abi`
 
@@ -2171,6 +2426,442 @@ pub enum Bar {}
 pub enum Foo {}
 ```
 
+## `one_line_simple_blocks`
+
+Structural formatting, this fork only. Put a block on one line when it holds a single simple statement and
+fits: `if !closed { count += 1; }`, `else { break; }`. Function bodies and loop bodies are never put
+on one line. A statement is simple when it has at most 3 parts, where each path, literal, call,
+method call, field access, operator, `?`, `.await`, macro call, `return`, `break` and `continue`
+counts as one part. Other blocks are always written on several lines.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    if ipsum {
+        dolor += 1;
+    } else {
+        sit.amet(consectetur, adipiscing);
+    }
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    if ipsum { dolor += 1; } else {
+        sit.amet(consectetur, adipiscing);
+    }
+}
+```
+
+## `or_patterns_vertical`
+
+Structural formatting, this fork only. The or-pattern of a match arm without a guard goes one alternative
+per line, padded to the same width, so each `|` lines up under the `>` of the `=>`. With
+`anchor_alignment`, alternatives of the same shape are also aligned in columns.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem(e: Error) -> bool {
+    match e {
+        Error::ConnectionClosed | Error::AlreadyClosed => true,
+        _ => false,
+    }
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem(e: Error) -> bool {
+    match e {
+        Error::ConnectionClosed  |
+        Error::AlreadyClosed    => true,
+        _ => false,
+    }
+}
+```
+
+## `match_arm_multi_line_block`
+
+Structural formatting, this fork only. A match arm body that takes several lines goes in a block; a body
+on one line stays without one.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem(x: Option<u8>) -> Result<u8, Error> {
+    match x {
+        Some(v) => Ok(v),
+        None => Err(Error::new(
+            ErrorKind::Other,
+            "no value given to lorem ipsum dolor sit amet",
+        )),
+    }
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem(x: Option<u8>) -> Result<u8, Error> {
+    match x {
+        Some(v) => Ok(v),
+        None => {
+            Err(Error::new(
+                ErrorKind::Other,
+                "no value given to lorem ipsum dolor sit amet",
+            ))
+        }
+    }
+}
+```
+
+## `rhs_next_line_blank`
+
+Structural formatting, this fork only. A value that goes on the line after `=` has a blank line before
+it. With `structural_blank_lines`, such a `let` gets the blank lines of a block around it.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    let (ipsum, dolor, sit_amet) =
+        consectetur::adipiscing_elit_sed_do(eiusmod, tempor, incididunt, ut);
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    let (ipsum, dolor, sit_amet) =
+
+        consectetur::adipiscing_elit_sed_do(eiusmod, tempor, incididunt, ut);
+}
+```
+
+## `one_line_attributes`
+
+Structural formatting, this fork only. A single attribute stays on its item's line, whatever the source:
+always for `async_fn`, `async_fn_local` and `async_fn_nosend`, and for a one-line item next to
+another with the same attribute, so they align. Otherwise it goes on its own line.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+impl Lorem {
+    #[async_fn]
+    fn ipsum(&mut self, _: Ping) {}
+
+    #[inline]
+    fn dolor() {}
+}
+```
+
+#### `true`:
+
+```rust
+impl Lorem {
+    #[async_fn] fn ipsum(&mut self, _: Ping) {}
+
+    #[inline]
+    fn dolor() {}
+}
+```
+
+## `one_line_struct_def`
+
+Structural formatting, this fork only. A struct definition written on one line stays on one line when it
+fits, also with `brace_style = "AlwaysNextLine"`: `struct MyActor { count: u8 }`.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+struct Lorem {
+    ipsum: u8,
+}
+struct Dolor {
+    sit: u8,
+}
+```
+
+#### `true`:
+
+```rust
+struct Lorem {
+    ipsum: u8,
+}
+struct Dolor { sit: u8 }
+```
+
+## `match_arm_commas_aligned`
+
+Structural formatting, this fork only; needs `anchor_alignment`. Consecutive one-line match arms have
+their commas aligned in a column, ` ,`, like the commas after struct fields, in parts that need
+at most 65 spaces. The last arm of a match has a comma only when it is aligned with others. (The
+examples are not checked: they need two options.)
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+#![rustfmt::skip]
+
+fn f() {
+    match result {
+        Ok(handle) => Ok(handle.await),
+        Err(err)   => Err(err),
+    }
+    match x {
+        Some(v) => {
+            foo();
+            v
+        }
+        None => 0,
+    }
+}
+```
+
+#### `true`:
+
+```rust
+#![rustfmt::skip]
+
+fn f() {
+    match result {
+        Ok(handle) => Ok(handle.await) ,
+        Err(err)   => Err(err)         ,
+    }
+    match x {
+        Some(v) => {
+            foo();
+            v
+        }
+        None => 0
+    }
+}
+```
+
+## `fn_async_body_same_line`
+
+Structural formatting, this fork only. A function whose body is only an async block, plain or pinned
+(`Box::pin( async … )`, `async … .boxed()`), opens it on the signature line and closes both on one
+line: the pinning is boilerplate, the block holds what the function does. (The examples are not
+checked: async blocks need edition 2018.)
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+#![rustfmt::skip]
+
+fn handle(&mut self, msg: Add) -> Return<()> {
+    Box::pin(async move {
+        self.count += msg.0;
+    })
+}
+```
+
+#### `true`:
+
+```rust
+#![rustfmt::skip]
+
+fn handle(&mut self, msg: Add) -> Return<()> { Box::pin( async move
+{
+    self.count += msg.0;
+})}
+```
+
+## `one_line_like_structs`
+
+Structural formatting, this fork only. A struct definition goes on one line, when it fits, if the item next
+to it is a struct with the same attributes, so they can be aligned. Alone, it is formatted as usual.
+The names of a tuple struct and a struct with fields among them are padded, so that `(` and `{`
+start in the same column.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+#[derive(Debug)]
+struct SetNick {
+    nick: String,
+}
+#[derive(Debug)]
+struct Join {
+    nick: String,
+    room: u8,
+}
+
+struct Alone {
+    a: u8,
+}
+```
+
+#### `true`:
+
+```rust
+#[derive(Debug)]
+struct SetNick { nick: String }
+#[derive(Debug)]
+struct Join { nick: String, room: u8 }
+
+struct Alone {
+    a: u8,
+}
+```
+
+## `one_line_like_fns`
+
+Structural formatting, this fork only. A short function goes on one line if the item next to it is a
+function with the same signature apart from its name, so they can be aligned. Short: its body is a
+single statement of at most 10 components, and the function written on one line fits well within
+`max_width`. Alone, it is formatted as usual.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn bob(conn: u8) {
+    subscriber(conn, "Bob");
+}
+fn alice(conn: u8) {
+    subscriber(conn, "Alice");
+}
+
+fn alone(x: u8) {
+    work(x);
+}
+```
+
+#### `true`:
+
+```rust
+fn bob(conn: u8) { subscriber(conn, "Bob"); }
+fn alice(conn: u8) { subscriber(conn, "Alice"); }
+
+fn alone(x: u8) {
+    work(x);
+}
+```
+
+## `bool_chain_split`
+
+Structural formatting, this fork only. A chain of `&&` or of `||` that would take 60 characters or more on
+one line goes one operand per line. The operators stand left of the column where the chain starts,
+so the operands line up, and comparisons among them are aligned on their operator. After a
+condition on several lines, the body of an `if` or `while` starts on a new line.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn eq(a: &T, b: &T) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b) && a.actor_info() == b.actor_info()
+}
+
+fn f() {
+    if self.rx.is_none() || self.tx.is_none() {
+        x();
+    }
+}
+```
+
+#### `true`:
+
+```rust
+fn eq(a: &T, b: &T) -> bool {
+       std::mem::discriminant(a) == std::mem::discriminant(b)
+    && a.actor_info()            == b.actor_info()
+}
+
+fn f() {
+    if self.rx.is_none() || self.tx.is_none() {
+        x();
+    }
+}
+```
+
+## `one_line_type_impls`
+
+Structural formatting, this fork only. A trait impl whose only item is a plain associated type goes on one
+line when the item next to it is an impl of the same trait and type, so they can be aligned:
+`impl Message for Add { type Return = (); }`. Alone, it is formatted as usual.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+impl Message for Add {
+    type Return = ();
+}
+impl Message for Show {
+    type Return = u64;
+}
+
+impl Actor for Sum {
+    type Context = Context<Self>;
+}
+```
+
+#### `true`:
+
+```rust
+impl Message for Add { type Return = (); }
+impl Message for Show { type Return = u64; }
+
+impl Actor for Sum {
+    type Context = Context<Self>;
+}
+```
+
 ## `overflow_delimited_expr`
 
 When structs, slices, arrays, and block/array-like macros are used as the last
@@ -2780,6 +3471,113 @@ fn main() {
 }
 ```
 
+## `spaces_within_delimiters`
+
+Structural formatting, this fork only. Put spaces inside the parentheses of calls, tuples, tuple structs,
+patterns and function signatures, and inside generic arguments, when the list is written on one line.
+
+A nested call stays tight, whatever its arguments, so the nesting shows: `addr.call( Add(10) )`,
+`exec.block_on( increment(4, exec.clone()) )`; only the outermost call is spaced. A short wrapper
+around a call, both names and their `(` in at most 11 characters, is tight, and the spaces go to
+the call inside: `Ok(Some( "x" ))`; not a macro around a function call or the other way round. So
+does a list whose only item is a simple argument of at most 3
+characters: `Err(e)`, `Ok(())`. A tuple of several items stays tight, `let (a, b) =`, unless one of
+its items has delimiters of its own: `( Box::new(x), 64 )`. The tuple pattern of a match arm is
+spaced: `( a, b ) =>`.
+
+Also puts spaces inside the braces of a one-line `use` list, `use a::{ b, c };`, and inside
+attributes, `#[ derive( Debug, Clone ) ]`, `#[ test ]`, except a bare attribute of at most 3 characters. An attribute argument list whose only
+argument is itself a list stays tight: `#[ cfg_attr( nightly, doc(cfg( feature = "x" )) ) ]`. Generic arguments get spaces only when one of them is a generic type that is
+not just a wrapper (a wrapper has a single argument that is itself generic):
+`Vec<Option< Sender<Event> >>`. A trait object with a generic trait counts as a generic type:
+`Box< dyn Future<Output = ()> + Send >`, `Box< dyn FnOnce() -> R >`, but `Box<dyn Error>`.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem(ipsum: usize) -> Vec<Option<Sender<Event>>> {
+    let (dolor, sit) = amet(ipsum, consectetur(adipiscing(elit)));
+    sed(Some(10))
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem( ipsum: usize ) -> Vec<Option< Sender<Event> >> {
+    let (dolor, sit) = amet( ipsum, consectetur(adipiscing(elit)) );
+    sed(Some(10))
+}
+```
+
+## `structural_blank_lines`
+
+Structural formatting, this fork only. Set the number of blank lines between items and statements from
+what they are, instead of keeping what was written:
+
+- Items: 3 blank lines between an item whose body has 12 lines or more and another item with a
+  body, 2 between other items on several lines or next to one, none between one-line items of the same kind (`use`, `mod x;`, `const`), 1
+  between one-line items of different kinds.
+- Statements: 2 blank lines around a multi-line `if`, `match`, loop or block, and around a nested
+  item; 1 around a statement with a delimiter on a line of its own (a struct literal laid out as a
+  block); otherwise at most 1, as written.
+- A header comment at the start of a file is followed by none when it is attached to the first
+  item; when set off from it, by 3 before an item with a body and 2 before a one-line item.
+- At most 1 blank line at the start of a body, as written, and none before its closing brace, but
+  exactly 1 before a closing brace or parenthesis with a method call on it: `}.boxed() }`,
+  `}).await`, `).expect( "…" )`.
+- 2 blank lines around an item, or a function of a trait, whose code takes one line apart from its
+  doc comments and attributes, or whose body has fewer than 12 lines between `{` and `}`, blank
+  lines included: 3 only between a longer body and another item with a body.
+- A blank line before an `else` on its own line, and around a match arm with a block body.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+use std::fmt;
+const LOREM: usize = 1;
+fn ipsum() {
+    let dolor = 1;
+    if dolor == LOREM {
+        sit();
+    }
+    amet();
+}
+fn consectetur() {}
+```
+
+#### `true`:
+
+```rust
+use std::fmt;
+
+const LOREM: usize = 1;
+
+
+fn ipsum() {
+    let dolor = 1;
+
+
+    if dolor == LOREM {
+        sit();
+    }
+
+
+    amet();
+}
+
+
+fn consectetur() {}
+```
+
 ## `struct_field_align_threshold`
 
 The maximum diff of width between struct fields to be aligned with each other.
@@ -2805,6 +3603,40 @@ struct Foo {
     x:   u32,
     yy:  u32,
     zzz: u32,
+}
+```
+
+## `struct_lit_brace_next_line`
+
+Structural formatting, this fork only. The opening brace of a struct literal or struct pattern goes on its
+own line when the fields take several lines. With 2 fields or more and 6 components or more (1 per
+field name plus the parts of its value), it goes one field per line; otherwise
+it stays on one line when it fits (raise `struct_lit_width` for that).
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+fn lorem() {
+    let ipsum = Dolor {
+        consectetur: 1,
+        adipiscing: 2,
+    };
+}
+```
+
+#### `true`:
+
+```rust
+fn lorem() {
+    let ipsum = Dolor
+    {
+        consectetur: 1,
+        adipiscing: 2,
+    };
 }
 ```
 
@@ -3034,6 +3866,40 @@ Enable unstable features on the unstable channel.
 - **Default value**: `false`
 - **Possible values**: `true`, `false`
 - **Stable**: No (tracking issue: [#3387](https://github.com/rust-lang/rustfmt/issues/3387))
+
+## `use_aligned_block`
+
+Structural formatting, this fork only. A `use` that fits on one line is written there. Otherwise, and
+always when it has several roots, it becomes a block in aligned columns: the path up to the last
+`::`, what follows it, and the `,`. A list too long for the line is split by repeating its path. An
+entry written as a nested block (`a::b::` with `{` on the next line) stays one. Blank lines between
+entries are kept and start a new alignment group. A `use` with comments inside keeps the default
+layout.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+use {
+    lorem::{dolor, ipsum},
+    sed::*,
+    sit_amet::consectetur::{adipiscing, elit},
+};
+```
+
+#### `true`:
+
+```rust
+use
+{
+    lorem                 :: {dolor, ipsum}     ,
+    sed                   :: *                  ,
+    sit_amet::consectetur :: {adipiscing, elit} ,
+};
+```
 
 ## `use_field_init_shorthand`
 
@@ -3293,6 +4159,37 @@ where Option<T>: Ipsum
 
 See also [`brace_style`](#brace_style), [`control_brace_style`](#control_brace_style).
 
+
+## `where_aligned_block`
+
+Structural formatting, this fork only. A `where` clause with a single bound that fits goes on the header
+line. Otherwise it is a block: a blank line after the header, `where` indented one level, the
+bounds one per line with their `:` aligned (unless the names differ in width by 20 or more) and
+their `,` aligned, and a blank line before `{`.
+
+- **Default value**: `false`
+- **Possible values**: `true`, `false`
+- **Stable**: No
+
+#### `false` (default):
+
+```rust
+impl<T> Lorem for Ipsum<T>
+where
+    T: Dolor,
+{
+    fn sit() {}
+}
+```
+
+#### `true`:
+
+```rust
+impl<T> Lorem for Ipsum<T> where T: Dolor
+{
+    fn sit() {}
+}
+```
 
 ## `wrap_comments`
 
